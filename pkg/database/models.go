@@ -7,18 +7,19 @@ import (
 // Session represents a SIPREC recording session
 type Session struct {
 	ID            string     `db:"id" json:"id"`
+	NodeID        string     `db:"node_id" json:"node_id"` // siprec instance that recorded the call
 	CallID        string     `db:"call_id" json:"call_id"`
-	SessionID     string     `db:"session_id" json:"session_id"`
-	Status        string     `db:"status" json:"status"`       // active, completed, failed, terminated
-	Transport     string     `db:"transport" json:"transport"` // udp, tcp, tls
+	SessionID     string     `db:"session_id" json:"session_id"` // recording session ID from rs-metadata
+	Status        string     `db:"status" json:"status"`         // active, completed, failed, partial, terminated
+	Transport     string     `db:"transport" json:"transport"`   // udp, tcp, tls, ...
 	SourceIP      string     `db:"source_ip" json:"source_ip"`
 	SourcePort    int        `db:"source_port" json:"source_port"`
 	LocalIP       string     `db:"local_ip" json:"local_ip"`
 	LocalPort     int        `db:"local_port" json:"local_port"`
 	StartTime     time.Time  `db:"start_time" json:"start_time"`
 	EndTime       *time.Time `db:"end_time" json:"end_time,omitempty"`
-	Duration      *int64     `db:"duration" json:"duration,omitempty"` // seconds
-	RecordingPath string     `db:"recording_path" json:"recording_path"`
+	Duration      *int64     `db:"duration" json:"duration,omitempty"`   // seconds
+	RecordingPath string     `db:"recording_path" json:"recording_path"` // empty = NULL
 	MetadataXML   *string    `db:"metadata_xml" json:"metadata_xml,omitempty"`
 	SDP           *string    `db:"sdp" json:"sdp,omitempty"`
 	Participants  int        `db:"participants" json:"participants"`
@@ -31,7 +32,7 @@ type Participant struct {
 	ID            string     `db:"id" json:"id"`
 	SessionID     string     `db:"session_id" json:"session_id"`
 	ParticipantID string     `db:"participant_id" json:"participant_id"` // from SIPREC metadata
-	Type          string     `db:"type" json:"type"`                     // caller, callee, observer
+	Type          string     `db:"type" json:"type"`                     // caller, callee, observer, unknown
 	NameID        *string    `db:"name_id" json:"name_id,omitempty"`
 	DisplayName   *string    `db:"display_name" json:"display_name,omitempty"`
 	AOR           *string    `db:"aor" json:"aor,omitempty"` // Address of Record
@@ -44,27 +45,30 @@ type Participant struct {
 
 // Stream represents an audio/video stream
 type Stream struct {
-	ID          string     `db:"id" json:"id"`
-	SessionID   string     `db:"session_id" json:"session_id"`
-	StreamID    string     `db:"stream_id" json:"stream_id"` // from SIPREC metadata
-	Label       string     `db:"label" json:"label"`
-	Mode        string     `db:"mode" json:"mode"`           // separate, mixed
-	Direction   string     `db:"direction" json:"direction"` // sendonly, recvonly, sendrecv
-	Codec       *string    `db:"codec" json:"codec,omitempty"`
-	SampleRate  *int       `db:"sample_rate" json:"sample_rate,omitempty"`
-	Channels    *int       `db:"channels" json:"channels,omitempty"`
-	StartTime   time.Time  `db:"start_time" json:"start_time"`
-	EndTime     *time.Time `db:"end_time" json:"end_time,omitempty"`
-	PacketCount *int64     `db:"packet_count" json:"packet_count,omitempty"`
-	ByteCount   *int64     `db:"byte_count" json:"byte_count,omitempty"`
-	CreatedAt   time.Time  `db:"created_at" json:"created_at"`
-	UpdatedAt   time.Time  `db:"updated_at" json:"updated_at"`
+	ID         string  `db:"id" json:"id"`
+	SessionID  string  `db:"session_id" json:"session_id"`
+	StreamID   string  `db:"stream_id" json:"stream_id"` // per-stream ID "<Call-ID>_<label>"
+	Label      string  `db:"label" json:"label"`
+	Mode       string  `db:"mode" json:"mode"`           // separate, mixed
+	Direction  string  `db:"direction" json:"direction"` // sendonly, recvonly, sendrecv
+	Codec      *string `db:"codec" json:"codec,omitempty"`
+	SampleRate *int    `db:"sample_rate" json:"sample_rate,omitempty"`
+	Channels   *int    `db:"channels" json:"channels,omitempty"`
+	// RecordingPath is the per-leg WAV file, local to the session's node.
+	RecordingPath *string    `db:"recording_path" json:"recording_path,omitempty"`
+	StartTime     time.Time  `db:"start_time" json:"start_time"`
+	EndTime       *time.Time `db:"end_time" json:"end_time,omitempty"`
+	PacketCount   *int64     `db:"packet_count" json:"packet_count,omitempty"`
+	ByteCount     *int64     `db:"byte_count" json:"byte_count,omitempty"`
+	CreatedAt     time.Time  `db:"created_at" json:"created_at"`
+	UpdatedAt     time.Time  `db:"updated_at" json:"updated_at"`
 }
 
 // CDR represents a Call Data Record
 type CDR struct {
 	ID               string     `db:"id" json:"id"`
-	SessionID        string     `db:"session_id" json:"session_id"`
+	SessionID        string     `db:"session_id" json:"session_id"` // sessions.id (UUID), not the recording session ID
+	NodeID           string     `db:"node_id" json:"node_id"`
 	CallID           string     `db:"call_id" json:"call_id"`
 	CallerID         *string    `db:"caller_id" json:"caller_id,omitempty"`
 	CalleeID         *string    `db:"callee_id" json:"callee_id,omitempty"`
@@ -180,42 +184,4 @@ type Transcription struct {
 	IsFinal    bool       `db:"is_final" json:"is_final"`
 	CreatedAt  time.Time  `db:"created_at" json:"created_at"`
 	UpdatedAt  time.Time  `db:"updated_at" json:"updated_at"`
-}
-
-// User represents system users for authentication
-type User struct {
-	ID           string     `db:"id" json:"id"`
-	Username     string     `db:"username" json:"username"`
-	Email        string     `db:"email" json:"email"`
-	PasswordHash string     `db:"password_hash" json:"-"`
-	Role         string     `db:"role" json:"role"` // admin, operator, viewer
-	IsActive     bool       `db:"is_active" json:"is_active"`
-	LastLogin    *time.Time `db:"last_login" json:"last_login,omitempty"`
-	CreatedAt    time.Time  `db:"created_at" json:"created_at"`
-	UpdatedAt    time.Time  `db:"updated_at" json:"updated_at"`
-}
-
-// APIKey represents API authentication keys
-type APIKey struct {
-	ID          string     `db:"id" json:"id"`
-	UserID      string     `db:"user_id" json:"user_id"`
-	Name        string     `db:"name" json:"name"`
-	KeyHash     string     `db:"key_hash" json:"-"`
-	Permissions []string   `db:"permissions" json:"permissions"` // JSON array
-	IsActive    bool       `db:"is_active" json:"is_active"`
-	ExpiresAt   *time.Time `db:"expires_at" json:"expires_at,omitempty"`
-	LastUsed    *time.Time `db:"last_used" json:"last_used,omitempty"`
-	CreatedAt   time.Time  `db:"created_at" json:"created_at"`
-	UpdatedAt   time.Time  `db:"updated_at" json:"updated_at"`
-}
-
-// SearchIndex represents full-text search indices
-type SearchIndex struct {
-	ID        string    `db:"id" json:"id"`
-	Type      string    `db:"type" json:"type"` // session, cdr, transcription
-	EntityID  string    `db:"entity_id" json:"entity_id"`
-	Content   string    `db:"content" json:"content"`
-	Metadata  string    `db:"metadata" json:"metadata"` // JSON
-	CreatedAt time.Time `db:"created_at" json:"created_at"`
-	UpdatedAt time.Time `db:"updated_at" json:"updated_at"`
 }

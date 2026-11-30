@@ -13,6 +13,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -1369,11 +1370,25 @@ func (s *CustomSIPServer) handleSiprecInvite(message *SIPMessage) {
 			if message.Connection != nil {
 				transport = message.Connection.transport
 			}
-			remoteAddr := ""
+			remoteAddr, localAddr := "", ""
 			if message.Connection != nil {
 				remoteAddr = message.Connection.remoteAddr
+				if message.Connection.conn != nil && message.Connection.conn.LocalAddr() != nil {
+					localAddr = message.Connection.conn.LocalAddr().String()
+				}
 			}
-			if err := svc.StartSession(recordingSession.ID, message.CallID, remoteAddr, transport); err != nil {
+			if err := svc.StartSession(cdr.SessionInfo{
+				RecordingSessionID:   recordingSession.ID,
+				CallID:               message.CallID,
+				RemoteAddr:           remoteAddr,
+				LocalAddr:            localAddr,
+				Transport:            transport,
+				MetadataXML:          rsMetadata,
+				SDP:                  sdpData,
+				Participants:         recordingSession.Participants,
+				CallingParticipantID: callingParticipantID(recordingSession),
+				StartTime:            recordingSession.StartTime,
+			}); err != nil {
 				logger.WithError(err).Warn("Failed to start CDR session")
 			} else {
 				update := cdr.CDRUpdate{}
@@ -2649,6 +2664,9 @@ func (s *CustomSIPServer) updateRecordingSession(session *siprec.RecordingSessio
 					logger.WithError(err).Warn("Failed to update CDR session after metadata refresh")
 				}
 			}
+			if err := svc.SyncParticipants(session.ID, session.Participants, callingParticipantID(session)); err != nil {
+				logger.WithError(err).Warn("Failed to sync CDR participants after metadata refresh")
+			}
 		}
 	}
 
@@ -3747,6 +3765,12 @@ func (s *CustomSIPServer) doFinalizeCall(callID string, callState *CallState, re
 		forwarder.Cleanup()
 	}
 
+	// Describe the recorded legs for the CDR/database before forwarders are released.
+	var cdrStreams []cdr.StreamInfo
+	if s.handler != nil && s.handler.CDRService() != nil && callState.RecordingSession != nil {
+		cdrStreams = collectStreamInfo(callID, callState)
+	}
+
 	// Collect recording legs with timing info for proper alignment (Fix G)
 	recordingLegs := make([]media.LegTiming, 0, len(callState.RTPForwarders))
 	if len(callState.RTPForwarders) > 0 {
@@ -3891,7 +3915,16 @@ func (s *CustomSIPServer) doFinalizeCall(callID string, callState *CallState, re
 			if status == "failed" && reason != "" {
 				errMsg = &reason
 			}
-			if err := svc.EndSession(callState.RecordingSession.ID, status, errMsg); err != nil {
+			sessionID := callState.RecordingSession.ID
+			if err := svc.SetStreams(sessionID, cdrStreams); err != nil {
+				s.logger.WithError(err).WithField("session_id", sessionID).Debug("Failed to attach recorded streams to CDR")
+			}
+			if combined := callState.RecordingSession.ExtendedMetadata["combined_recording_path"]; combined != "" {
+				if err := svc.UpdateSession(sessionID, cdr.CDRUpdate{RecordingPath: &combined}); err != nil {
+					s.logger.WithError(err).WithField("session_id", sessionID).Debug("Failed to set combined recording path on CDR")
+				}
+			}
+			if err := svc.EndSession(sessionID, status, errMsg); err != nil {
 				s.logger.WithError(err).WithField("session_id", callState.RecordingSession.ID).Warn("Failed to record CDR for terminated session")
 			}
 		}
@@ -4323,6 +4356,73 @@ func (s *CustomSIPServer) parseSiprecMetadata(rsMetadata []byte, message *SIPMes
 	}
 
 	return &metadata, nil
+}
+
+// callingParticipantID returns the participant ID a vendor extension marked
+// as the calling party (Oracle callingParty), or "".
+func callingParticipantID(session *siprec.RecordingSession) string {
+	if session == nil || session.ExtendedMetadata == nil {
+		return ""
+	}
+	return session.ExtendedMetadata["oracle_calling_party_id"]
+}
+
+// collectStreamInfo describes the call's recorded legs for the CDR service.
+// It must run before the forwarders are cleaned up. Forwarders may appear in
+// both RTPForwarders and StreamForwarders; each is reported once.
+func collectStreamInfo(callID string, callState *CallState) []cdr.StreamInfo {
+	labels := make(map[*media.RTPForwarder]string, len(callState.StreamForwarders))
+	for label, f := range callState.StreamForwarders {
+		if f != nil {
+			labels[f] = label
+		}
+	}
+
+	var ordered []*media.RTPForwarder
+	ordered = append(ordered, callState.RTPForwarders...)
+	if callState.RTPForwarder != nil {
+		ordered = append(ordered, callState.RTPForwarder)
+	}
+	streamLabels := make([]string, 0, len(callState.StreamForwarders))
+	for label := range callState.StreamForwarders {
+		streamLabels = append(streamLabels, label)
+	}
+	sort.Strings(streamLabels)
+	for _, label := range streamLabels {
+		ordered = append(ordered, callState.StreamForwarders[label])
+	}
+
+	seen := make(map[*media.RTPForwarder]bool, len(ordered))
+	var out []cdr.StreamInfo
+	for _, f := range ordered {
+		if f == nil || seen[f] || f.RecordingPath == "" {
+			continue
+		}
+		seen[f] = true
+
+		label := labels[f]
+		streamID := f.CallUUID
+		if streamID == "" {
+			streamID = callID
+			if label != "" {
+				streamID = callID + "_" + label
+			}
+		}
+		_, codecName, sampleRate, channels := f.GetCodecInfo()
+		info := cdr.StreamInfo{
+			StreamID:      streamID,
+			Label:         label,
+			RecordingPath: f.RecordingPath,
+			Codec:         codecName,
+			SampleRate:    sampleRate,
+			Channels:      channels,
+		}
+		if first, ok := media.GetFirstRTPTiming(f); ok {
+			info.StartTime = first
+		}
+		out = append(out, info)
+	}
+	return out
 }
 
 // buildStreamMetadata constructs per-stream metadata for AMQP publishing.

@@ -1,9 +1,12 @@
 package database
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -11,790 +14,416 @@ import (
 	"github.com/sirupsen/logrus"
 )
 
-// Repository provides database operations
+// Repository provides siprec's database operations. All tables live in the
+// schema configured on the connection (search_path), so queries use
+// unqualified table names.
+//
+// Writes are idempotent: rows carry application-generated UUIDs and inserts
+// use ON CONFLICT DO NOTHING, so the async writer can safely retry a
+// transaction whose commit acknowledgement was lost.
 type Repository struct {
-	db     *MySQLDatabase
+	db     *DB
 	logger *logrus.Logger
 }
 
-// NewRepository creates a new repository
-func NewRepository(db *MySQLDatabase, logger *logrus.Logger) *Repository {
-	return &Repository{
-		db:     db,
-		logger: logger,
-	}
+// NewRepository creates a new repository.
+func NewRepository(db *DB, logger *logrus.Logger) *Repository {
+	return &Repository{db: db, logger: logger}
 }
 
-// Session operations
+// ErrNotFound is returned (wrapped) when a requested row does not exist.
+var ErrNotFound = errors.New("not found")
 
-// CreateSession creates a new session record
-func (r *Repository) CreateSession(session *Session) error {
-	ctx, cancel := r.db.getContext()
-	defer cancel()
+type execer interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
 
-	session.ID = uuid.New().String()
-	session.CreatedAt = time.Now()
-	session.UpdatedAt = time.Now()
+// ---------------------------------------------------------------------------
+// Call lifecycle (used by the CDR service's async writer)
+// ---------------------------------------------------------------------------
 
-	query := `
+// StartCall inserts the session row and its initial participants in one
+// transaction.
+func (r *Repository) StartCall(ctx context.Context, session *Session, participants []*Participant) error {
+	return r.inTx(ctx, func(tx *sql.Tx) error {
+		if err := insertSession(ctx, tx, session); err != nil {
+			return err
+		}
+		for _, p := range participants {
+			p.SessionID = session.ID
+			if err := insertParticipant(ctx, tx, p); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// UpdateCall refreshes the participant count after a re-INVITE or UPDATE and
+// inserts participants not seen before.
+func (r *Repository) UpdateCall(ctx context.Context, sessionID string, participantCount int, newParticipants []*Participant) error {
+	return r.inTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE sessions SET participants = $1, updated_at = $2 WHERE id = $3`,
+			participantCount, time.Now().UTC(), sessionID); err != nil {
+			return fmt.Errorf("update session participants: %w", err)
+		}
+		for _, p := range newParticipants {
+			p.SessionID = sessionID
+			if err := insertParticipant(ctx, tx, p); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// FinishCall records the end of a call in one transaction: the per-leg
+// streams, the final session state, and the CDR.
+func (r *Repository) FinishCall(ctx context.Context, session *Session, streams []*Stream, cdr *CDR) error {
+	return r.inTx(ctx, func(tx *sql.Tx) error {
+		for _, s := range streams {
+			s.SessionID = session.ID
+			if err := insertStream(ctx, tx, s); err != nil {
+				return err
+			}
+		}
+		if err := updateSession(ctx, tx, session); err != nil {
+			return err
+		}
+		if cdr != nil {
+			cdr.SessionID = session.ID
+			if err := insertCDR(ctx, tx, cdr); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// MarkInterruptedSessions closes sessions this node left 'active' (after a
+// crash or kill, when no BYE or shutdown could record their end). Only rows
+// with this node's node_id are touched, so other servers sharing the
+// database are unaffected; DB_NODE_ID must therefore be unique per server.
+// It must run before the node accepts calls.
+func (r *Repository) MarkInterruptedSessions(ctx context.Context, nodeID string) (int64, error) {
+	res, err := r.db.db.ExecContext(ctx, `
+		UPDATE sessions SET status = 'terminated', updated_at = $2
+		WHERE node_id = $1 AND status = 'active'`, nodeID, time.Now().UTC())
+	if err != nil {
+		return 0, fmt.Errorf("mark interrupted sessions: %w", err)
+	}
+	return res.RowsAffected()
+}
+
+func (r *Repository) inTx(ctx context.Context, fn func(tx *sql.Tx) error) error {
+	tx, err := r.db.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin transaction: %w", err)
+	}
+	if err := fn(tx); err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit: %w", err)
+	}
+	return nil
+}
+
+// ---------------------------------------------------------------------------
+// Single-row writes
+// ---------------------------------------------------------------------------
+
+// CreateSession inserts a session row. An empty ID is filled with a new UUID.
+func (r *Repository) CreateSession(ctx context.Context, session *Session) error {
+	return insertSession(ctx, r.db.db, session)
+}
+
+// UpdateSession updates the mutable fields of a session row.
+func (r *Repository) UpdateSession(ctx context.Context, session *Session) error {
+	return updateSession(ctx, r.db.db, session)
+}
+
+// CreateParticipant inserts a participant row.
+func (r *Repository) CreateParticipant(ctx context.Context, participant *Participant) error {
+	return insertParticipant(ctx, r.db.db, participant)
+}
+
+// CreateStream inserts a stream row.
+func (r *Repository) CreateStream(ctx context.Context, stream *Stream) error {
+	return insertStream(ctx, r.db.db, stream)
+}
+
+// CreateCDR inserts a CDR row.
+func (r *Repository) CreateCDR(ctx context.Context, cdr *CDR) error {
+	return insertCDR(ctx, r.db.db, cdr)
+}
+
+func insertSession(ctx context.Context, ex execer, s *Session) error {
+	now := time.Now().UTC()
+	if s.ID == "" {
+		s.ID = uuid.NewString()
+	}
+	if s.Status == "" {
+		s.Status = "active"
+	}
+	if s.Transport == "" {
+		s.Transport = "unknown"
+	}
+	stampCreated(&s.CreatedAt, &s.UpdatedAt, now)
+
+	_, err := ex.ExecContext(ctx, `
 		INSERT INTO sessions (
-			id, call_id, session_id, status, transport, source_ip, source_port,
-			local_ip, local_port, start_time, recording_path, metadata_xml, sdp,
-			participants, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`
-
-	_, err := r.db.db.ExecContext(ctx, query,
-		session.ID, session.CallID, session.SessionID, session.Status,
-		session.Transport, session.SourceIP, session.SourcePort,
-		session.LocalIP, session.LocalPort, session.StartTime,
-		session.RecordingPath, session.MetadataXML, session.SDP,
-		session.Participants, session.CreatedAt, session.UpdatedAt,
+			id, node_id, call_id, session_id, status, transport, source_ip, source_port,
+			local_ip, local_port, start_time, end_time, duration, recording_path,
+			metadata_xml, sdp, participants, created_at, updated_at
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
+		ON CONFLICT (id) DO NOTHING`,
+		s.ID, s.NodeID, s.CallID, s.SessionID, s.Status, s.Transport,
+		nullString(s.SourceIP), nullInt(s.SourcePort), nullString(s.LocalIP), nullInt(s.LocalPort),
+		s.StartTime, s.EndTime, s.Duration, nullString(s.RecordingPath),
+		s.MetadataXML, s.SDP, s.Participants, s.CreatedAt, s.UpdatedAt,
 	)
-
 	if err != nil {
-		r.logger.WithError(err).Error("Failed to create session")
-		return fmt.Errorf("failed to create session: %w", err)
+		return fmt.Errorf("insert session: %w", err)
 	}
-
-	r.logger.WithFields(logrus.Fields{
-		"session_id": session.ID,
-		"call_id":    session.CallID,
-		"transport":  session.Transport,
-	}).Info("Session created successfully")
-
 	return nil
 }
 
-// UpdateSession updates an existing session
-func (r *Repository) UpdateSession(session *Session) error {
-	ctx, cancel := r.db.getContext()
-	defer cancel()
-
-	session.UpdatedAt = time.Now()
-
-	query := `
+func updateSession(ctx context.Context, ex execer, s *Session) error {
+	s.UpdatedAt = time.Now().UTC()
+	_, err := ex.ExecContext(ctx, `
 		UPDATE sessions SET
-			status = ?, end_time = ?, duration = ?, metadata_xml = ?,
-			participants = ?, updated_at = ?
-		WHERE id = ?
-	`
-
-	_, err := r.db.db.ExecContext(ctx, query,
-		session.Status, session.EndTime, session.Duration,
-		session.MetadataXML, session.Participants, session.UpdatedAt,
-		session.ID,
+			status = $1, end_time = $2, duration = $3, recording_path = $4,
+			participants = $5, updated_at = $6
+		WHERE id = $7`,
+		s.Status, s.EndTime, s.Duration, nullString(s.RecordingPath),
+		s.Participants, s.UpdatedAt, s.ID,
 	)
-
 	if err != nil {
-		r.logger.WithError(err).WithField("session_id", session.ID).Error("Failed to update session")
-		return fmt.Errorf("failed to update session: %w", err)
+		return fmt.Errorf("update session: %w", err)
 	}
-
 	return nil
 }
 
-// GetSession retrieves a session by ID
-func (r *Repository) GetSession(id string) (*Session, error) {
-	ctx, cancel := r.db.getContext()
-	defer cancel()
-
-	query := `
-		SELECT id, call_id, session_id, status, transport, source_ip, source_port,
-			   local_ip, local_port, start_time, end_time, duration, recording_path,
-			   metadata_xml, sdp, participants, created_at, updated_at
-		FROM sessions WHERE id = ?
-	`
-
-	session := &Session{}
-	err := r.db.db.QueryRowContext(ctx, query, id).Scan(
-		&session.ID, &session.CallID, &session.SessionID, &session.Status,
-		&session.Transport, &session.SourceIP, &session.SourcePort,
-		&session.LocalIP, &session.LocalPort, &session.StartTime,
-		&session.EndTime, &session.Duration, &session.RecordingPath,
-		&session.MetadataXML, &session.SDP, &session.Participants,
-		&session.CreatedAt, &session.UpdatedAt,
-	)
-
-	if err != nil {
-		if err == sql.ErrNoRows {
-			return nil, fmt.Errorf("session not found: %s", id)
-		}
-		r.logger.WithError(err).WithField("session_id", id).Error("Failed to get session")
-		return nil, fmt.Errorf("failed to get session: %w", err)
+func insertParticipant(ctx context.Context, ex execer, p *Participant) error {
+	now := time.Now().UTC()
+	if p.ID == "" {
+		p.ID = uuid.NewString()
 	}
-
-	return session, nil
-}
-
-// SearchSessions searches sessions with filters
-func (r *Repository) SearchSessions(filters SessionFilters) ([]*Session, int, error) {
-	ctx, cancel := r.db.getContext()
-	defer cancel()
-
-	query, args := r.buildSessionQuery(filters)
-
-	// Get total count
-	countQuery := strings.Replace(query, "SELECT id, call_id, session_id, status, transport, source_ip, source_port, local_ip, local_port, start_time, end_time, duration, recording_path, metadata_xml, sdp, participants, created_at, updated_at", "SELECT COUNT(*)", 1)
-
-	var total int
-	err := r.db.db.QueryRowContext(ctx, countQuery, args...).Scan(&total)
-	if err != nil {
-		return nil, 0, fmt.Errorf("failed to count sessions: %w", err)
+	if p.Type == "" {
+		p.Type = "unknown"
 	}
-
-	// Add pagination
-	if filters.Limit > 0 {
-		query += " LIMIT ?"
-		args = append(args, filters.Limit)
+	if p.JoinTime.IsZero() {
+		p.JoinTime = now
 	}
-	if filters.Offset > 0 {
-		query += " OFFSET ?"
-		args = append(args, filters.Offset)
-	}
+	stampCreated(&p.CreatedAt, &p.UpdatedAt, now)
 
-	rows, err := r.db.db.QueryContext(ctx, query, args...)
-	if err != nil {
-		r.logger.WithError(err).Error("Failed to search sessions")
-		return nil, 0, fmt.Errorf("failed to search sessions: %w", err)
-	}
-	defer rows.Close()
-
-	var sessions []*Session
-	for rows.Next() {
-		session := &Session{}
-		err := rows.Scan(
-			&session.ID, &session.CallID, &session.SessionID, &session.Status,
-			&session.Transport, &session.SourceIP, &session.SourcePort,
-			&session.LocalIP, &session.LocalPort, &session.StartTime,
-			&session.EndTime, &session.Duration, &session.RecordingPath,
-			&session.MetadataXML, &session.SDP, &session.Participants,
-			&session.CreatedAt, &session.UpdatedAt,
-		)
-		if err != nil {
-			r.logger.WithError(err).Error("Failed to scan session row")
-			continue
-		}
-		sessions = append(sessions, session)
-	}
-
-	return sessions, total, nil
-}
-
-// Participant operations
-
-// CreateParticipant stores a participant record for a session.
-func (r *Repository) CreateParticipant(participant *Participant) error {
-	ctx, cancel := r.db.getContext()
-	defer cancel()
-
-	participant.ID = uuid.New().String()
-	now := time.Now()
-	participant.CreatedAt = now
-	participant.UpdatedAt = now
-
-	query := `
+	_, err := ex.ExecContext(ctx, `
 		INSERT INTO participants (
 			id, session_id, participant_id, type, name_id, display_name,
 			aor, stream_id, join_time, leave_time, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`
-
-	_, err := r.db.db.ExecContext(ctx, query,
-		participant.ID, participant.SessionID, participant.ParticipantID,
-		participant.Type, participant.NameID, participant.DisplayName,
-		participant.AOR, participant.StreamID, participant.JoinTime,
-		participant.LeaveTime, participant.CreatedAt, participant.UpdatedAt,
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+		ON CONFLICT DO NOTHING`,
+		p.ID, p.SessionID, p.ParticipantID, p.Type, p.NameID, p.DisplayName,
+		p.AOR, p.StreamID, p.JoinTime, p.LeaveTime, p.CreatedAt, p.UpdatedAt,
 	)
 	if err != nil {
-		return fmt.Errorf("failed to create participant: %w", err)
+		return fmt.Errorf("insert participant: %w", err)
 	}
-
 	return nil
 }
 
-// UpdateParticipant updates a participant entry.
-func (r *Repository) UpdateParticipant(participant *Participant) error {
-	ctx, cancel := r.db.getContext()
-	defer cancel()
-
-	participant.UpdatedAt = time.Now()
-
-	query := `
-		UPDATE participants SET
-			type = ?, name_id = ?, display_name = ?, aor = ?, stream_id = ?,
-			join_time = ?, leave_time = ?, updated_at = ?
-		WHERE id = ?
-	`
-
-	_, err := r.db.db.ExecContext(ctx, query,
-		participant.Type, participant.NameID, participant.DisplayName,
-		participant.AOR, participant.StreamID, participant.JoinTime,
-		participant.LeaveTime, participant.UpdatedAt, participant.ID,
-	)
-	if err != nil {
-		return fmt.Errorf("failed to update participant: %w", err)
+func insertStream(ctx context.Context, ex execer, s *Stream) error {
+	now := time.Now().UTC()
+	if s.ID == "" {
+		s.ID = uuid.NewString()
 	}
-
-	return nil
-}
-
-// GetParticipantsBySession returns participants for a session.
-func (r *Repository) GetParticipantsBySession(sessionID string) ([]*Participant, error) {
-	ctx, cancel := r.db.getContext()
-	defer cancel()
-
-	query := `
-		SELECT id, session_id, participant_id, type, name_id, display_name,
-			   aor, stream_id, join_time, leave_time, created_at, updated_at
-		FROM participants
-		WHERE session_id = ?
-		ORDER BY join_time ASC
-	`
-
-	rows, err := r.db.db.QueryContext(ctx, query, sessionID)
-	if err != nil {
-		return nil, fmt.Errorf("failed to query participants: %w", err)
+	if s.Mode == "" {
+		s.Mode = "separate"
 	}
-	defer rows.Close()
-
-	var participants []*Participant
-	for rows.Next() {
-		p := &Participant{}
-		var nameID, displayName, aor, streamID sql.NullString
-		var leaveTime sql.NullTime
-
-		if err := rows.Scan(
-			&p.ID, &p.SessionID, &p.ParticipantID, &p.Type,
-			&nameID, &displayName, &aor, &streamID,
-			&p.JoinTime, &leaveTime, &p.CreatedAt, &p.UpdatedAt,
-		); err != nil {
-			return nil, fmt.Errorf("failed to scan participant row: %w", err)
-		}
-
-		if nameID.Valid {
-			val := nameID.String
-			p.NameID = &val
-		}
-		if displayName.Valid {
-			val := displayName.String
-			p.DisplayName = &val
-		}
-		if aor.Valid {
-			val := aor.String
-			p.AOR = &val
-		}
-		if streamID.Valid {
-			val := streamID.String
-			p.StreamID = &val
-		}
-		if leaveTime.Valid {
-			val := leaveTime.Time
-			p.LeaveTime = &val
-		}
-
-		participants = append(participants, p)
+	if s.Direction == "" {
+		s.Direction = "sendonly"
 	}
+	if s.StartTime.IsZero() {
+		s.StartTime = now
+	}
+	stampCreated(&s.CreatedAt, &s.UpdatedAt, now)
 
-	return participants, nil
-}
-
-// Stream operations
-
-// CreateStream stores a stream entry for a session.
-func (r *Repository) CreateStream(stream *Stream) error {
-	ctx, cancel := r.db.getContext()
-	defer cancel()
-
-	stream.ID = uuid.New().String()
-	now := time.Now()
-	stream.CreatedAt = now
-	stream.UpdatedAt = now
-
-	query := `
+	_, err := ex.ExecContext(ctx, `
 		INSERT INTO streams (
-			id, session_id, stream_id, label, mode, direction, codec,
-			sample_rate, channels, start_time, end_time, packet_count,
-			byte_count, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`
-
-	_, err := r.db.db.ExecContext(ctx, query,
-		stream.ID, stream.SessionID, stream.StreamID, stream.Label,
-		stream.Mode, stream.Direction, stream.Codec, stream.SampleRate,
-		stream.Channels, stream.StartTime, stream.EndTime, stream.PacketCount,
-		stream.ByteCount, stream.CreatedAt, stream.UpdatedAt,
+			id, session_id, stream_id, label, mode, direction, codec, sample_rate,
+			channels, recording_path, start_time, end_time, packet_count, byte_count,
+			created_at, updated_at
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+		ON CONFLICT DO NOTHING`,
+		s.ID, s.SessionID, s.StreamID, s.Label, s.Mode, s.Direction, s.Codec, s.SampleRate,
+		s.Channels, s.RecordingPath, s.StartTime, s.EndTime, s.PacketCount, s.ByteCount,
+		s.CreatedAt, s.UpdatedAt,
 	)
 	if err != nil {
-		return fmt.Errorf("failed to create stream: %w", err)
+		return fmt.Errorf("insert stream: %w", err)
 	}
-
 	return nil
 }
 
-// UpdateStream updates stream metadata.
-func (r *Repository) UpdateStream(stream *Stream) error {
-	ctx, cancel := r.db.getContext()
-	defer cancel()
+func insertCDR(ctx context.Context, ex execer, c *CDR) error {
+	now := time.Now().UTC()
+	if c.ID == "" {
+		c.ID = uuid.NewString()
+	}
+	if c.Transport == "" {
+		c.Transport = "unknown"
+	}
+	stampCreated(&c.CreatedAt, &c.UpdatedAt, now)
 
-	stream.UpdatedAt = time.Now()
-
-	query := `
-		UPDATE streams SET
-			label = ?, mode = ?, direction = ?, codec = ?, sample_rate = ?,
-			channels = ?, start_time = ?, end_time = ?, packet_count = ?,
-			byte_count = ?, updated_at = ?
-		WHERE id = ?
-	`
-
-	_, err := r.db.db.ExecContext(ctx, query,
-		stream.Label, stream.Mode, stream.Direction, stream.Codec,
-		stream.SampleRate, stream.Channels, stream.StartTime, stream.EndTime,
-		stream.PacketCount, stream.ByteCount, stream.UpdatedAt, stream.ID,
-	)
+	vendorJSON, err := json.Marshal(c.vendorMetadata())
 	if err != nil {
-		return fmt.Errorf("failed to update stream: %w", err)
+		return fmt.Errorf("encode cdr vendor metadata: %w", err)
 	}
 
+	_, err = ex.ExecContext(ctx, `
+		INSERT INTO cdr (
+			id, session_id, node_id, call_id, caller_id, callee_id, start_time, end_time,
+			duration, recording_path, recording_size, transcription_id, quality,
+			transport, source_ip, codec, sample_rate, participant_count, stream_count,
+			status, error_message, billing_code, cost_center, vendor_type, ucid,
+			oracle_ucid, conversation_id, cisco_session_id, vendor_metadata,
+			created_at, updated_at
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16,
+			$17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31)
+		ON CONFLICT DO NOTHING`,
+		c.ID, c.SessionID, c.NodeID, c.CallID, c.CallerID, c.CalleeID, c.StartTime, c.EndTime,
+		c.Duration, nullString(c.RecordingPath), c.RecordingSize, c.TranscriptionID, c.Quality,
+		c.Transport, nullString(c.SourceIP), c.Codec, c.SampleRate, c.ParticipantCount, c.StreamCount,
+		c.Status, c.ErrorMessage, c.BillingCode, c.CostCenter, c.VendorType, c.UCID,
+		c.OracleUCID, c.ConversationID, c.CiscoSessionID, string(vendorJSON),
+		c.CreatedAt, c.UpdatedAt,
+	)
+	if err != nil {
+		return fmt.Errorf("insert cdr: %w", err)
+	}
 	return nil
 }
 
-// GetStreamsBySession returns streams for a session.
-func (r *Repository) GetStreamsBySession(sessionID string) ([]*Stream, error) {
-	ctx, cancel := r.db.getContext()
-	defer cancel()
-
-	query := `
-		SELECT id, session_id, stream_id, label, mode, direction, codec,
-			   sample_rate, channels, start_time, end_time, packet_count,
-			   byte_count, created_at, updated_at
-		FROM streams
-		WHERE session_id = ?
-		ORDER BY start_time ASC
-	`
-
-	rows, err := r.db.db.QueryContext(ctx, query, sessionID)
+// CreateEvent inserts an audit event.
+func (r *Repository) CreateEvent(ctx context.Context, event *Event) error {
+	if event.ID == "" {
+		event.ID = uuid.NewString()
+	}
+	if event.CreatedAt.IsZero() {
+		event.CreatedAt = time.Now().UTC()
+	}
+	var metadata any
+	if event.Metadata != nil {
+		b, err := json.Marshal(event.Metadata)
+		if err != nil {
+			return fmt.Errorf("encode event metadata: %w", err)
+		}
+		metadata = string(b)
+	}
+	_, err := r.db.db.ExecContext(ctx, `
+		INSERT INTO events (id, session_id, type, level, message, source, source_ip, user_agent, metadata, created_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+		ON CONFLICT (id) DO NOTHING`,
+		event.ID, event.SessionID, event.Type, event.Level, event.Message, event.Source,
+		event.SourceIP, event.UserAgent, metadata, event.CreatedAt,
+	)
 	if err != nil {
-		return nil, fmt.Errorf("failed to query streams: %w", err)
+		return fmt.Errorf("insert event: %w", err)
 	}
-	defer rows.Close()
-
-	var streams []*Stream
-	for rows.Next() {
-		s := &Stream{}
-		var codec sql.NullString
-		var sampleRate, channels sql.NullInt64
-		var endTime sql.NullTime
-		var packetCount, byteCount sql.NullInt64
-
-		if err := rows.Scan(
-			&s.ID, &s.SessionID, &s.StreamID, &s.Label, &s.Mode, &s.Direction,
-			&codec, &sampleRate, &channels, &s.StartTime, &endTime,
-			&packetCount, &byteCount, &s.CreatedAt, &s.UpdatedAt,
-		); err != nil {
-			return nil, fmt.Errorf("failed to scan stream row: %w", err)
-		}
-
-		if codec.Valid {
-			val := codec.String
-			s.Codec = &val
-		}
-		if sampleRate.Valid {
-			val := int(sampleRate.Int64)
-			s.SampleRate = &val
-		}
-		if channels.Valid {
-			val := int(channels.Int64)
-			s.Channels = &val
-		}
-		if endTime.Valid {
-			val := endTime.Time
-			s.EndTime = &val
-		}
-		if packetCount.Valid {
-			val := packetCount.Int64
-			s.PacketCount = &val
-		}
-		if byteCount.Valid {
-			val := byteCount.Int64
-			s.ByteCount = &val
-		}
-
-		streams = append(streams, s)
-	}
-
-	return streams, nil
+	return nil
 }
 
-// Transcription operations
-
-// CreateTranscription stores a transcription entry.
-func (r *Repository) CreateTranscription(t *Transcription) error {
-	ctx, cancel := r.db.getContext()
-	defer cancel()
-
-	t.ID = uuid.New().String()
-	now := time.Now()
-	t.CreatedAt = now
-	t.UpdatedAt = now
-
-	query := `
+// CreateTranscription inserts a transcription row.
+func (r *Repository) CreateTranscription(ctx context.Context, t *Transcription) error {
+	now := time.Now().UTC()
+	if t.ID == "" {
+		t.ID = uuid.NewString()
+	}
+	stampCreated(&t.CreatedAt, &t.UpdatedAt, now)
+	_, err := r.db.db.ExecContext(ctx, `
 		INSERT INTO transcriptions (
 			id, session_id, stream_id, provider, language, text, confidence,
 			start_time, end_time, word_count, speaker, is_final, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`
-
-	_, err := r.db.db.ExecContext(ctx, query,
-		t.ID, t.SessionID, t.StreamID, t.Provider, t.Language, t.Text,
-		t.Confidence, t.StartTime, t.EndTime, t.WordCount, t.Speaker,
-		t.IsFinal, t.CreatedAt, t.UpdatedAt,
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+		ON CONFLICT (id) DO NOTHING`,
+		t.ID, t.SessionID, t.StreamID, t.Provider, t.Language, t.Text, t.Confidence,
+		t.StartTime, t.EndTime, t.WordCount, t.Speaker, t.IsFinal, t.CreatedAt, t.UpdatedAt,
 	)
 	if err != nil {
-		return fmt.Errorf("failed to create transcription: %w", err)
+		return fmt.Errorf("insert transcription: %w", err)
 	}
-
 	return nil
 }
 
-// UpdateTranscription updates transcription content and metadata.
-func (r *Repository) UpdateTranscription(t *Transcription) error {
-	ctx, cancel := r.db.getContext()
+// ---------------------------------------------------------------------------
+// Reads (used by GDPR export/erase)
+// ---------------------------------------------------------------------------
+
+const sessionColumns = `id, node_id, call_id, session_id, status, transport, source_ip, source_port,
+	local_ip, local_port, start_time, end_time, duration, recording_path,
+	metadata_xml, sdp, participants, created_at, updated_at`
+
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanSession(row rowScanner) (*Session, error) {
+	s := &Session{}
+	var sourceIP, localIP, recordingPath sql.NullString
+	var sourcePort, localPort sql.NullInt64
+	if err := row.Scan(
+		&s.ID, &s.NodeID, &s.CallID, &s.SessionID, &s.Status, &s.Transport,
+		&sourceIP, &sourcePort, &localIP, &localPort, &s.StartTime, &s.EndTime,
+		&s.Duration, &recordingPath, &s.MetadataXML, &s.SDP, &s.Participants,
+		&s.CreatedAt, &s.UpdatedAt,
+	); err != nil {
+		return nil, err
+	}
+	s.SourceIP = sourceIP.String
+	s.SourcePort = int(sourcePort.Int64)
+	s.LocalIP = localIP.String
+	s.LocalPort = int(localPort.Int64)
+	s.RecordingPath = recordingPath.String
+	return s, nil
+}
+
+// GetSession retrieves a session by its UUID.
+func (r *Repository) GetSession(id string) (*Session, error) {
+	ctx, cancel := r.db.queryContext()
 	defer cancel()
 
-	t.UpdatedAt = time.Now()
-
-	query := `
-		UPDATE transcriptions SET
-			text = ?, confidence = ?, end_time = ?, word_count = ?, speaker = ?,
-			is_final = ?, updated_at = ?
-		WHERE id = ?
-	`
-
-	_, err := r.db.db.ExecContext(ctx, query,
-		t.Text, t.Confidence, t.EndTime, t.WordCount, t.Speaker,
-		t.IsFinal, t.UpdatedAt, t.ID,
-	)
-	if err != nil {
-		return fmt.Errorf("failed to update transcription: %w", err)
+	s, err := scanSession(r.db.db.QueryRowContext(ctx, `SELECT `+sessionColumns+` FROM sessions WHERE id = $1`, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("session %s: %w", id, ErrNotFound)
 	}
-
-	return nil
+	if err != nil {
+		return nil, fmt.Errorf("get session: %w", err)
+	}
+	return s, nil
 }
 
-// GetTranscriptionsBySession returns transcriptions for a session.
-func (r *Repository) GetTranscriptionsBySession(sessionID string) ([]*Transcription, error) {
-	ctx, cancel := r.db.getContext()
+// GetSessionByCallID retrieves the latest session for a SIP Call-ID.
+func (r *Repository) GetSessionByCallID(callID string) (*Session, error) {
+	ctx, cancel := r.db.queryContext()
 	defer cancel()
 
-	query := `
-		SELECT id, session_id, stream_id, provider, language, text, confidence,
-			   start_time, end_time, word_count, speaker, is_final, created_at, updated_at
-		FROM transcriptions
-		WHERE session_id = ?
-		ORDER BY start_time ASC
-	`
-
-	rows, err := r.db.db.QueryContext(ctx, query, sessionID)
+	s, err := scanSession(r.db.db.QueryRowContext(ctx,
+		`SELECT `+sessionColumns+` FROM sessions WHERE call_id = $1 ORDER BY start_time DESC LIMIT 1`, callID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("session for call %s: %w", callID, ErrNotFound)
+	}
 	if err != nil {
-		return nil, fmt.Errorf("failed to query transcriptions: %w", err)
+		return nil, fmt.Errorf("get session by call ID: %w", err)
 	}
-	defer rows.Close()
-
-	var transcriptions []*Transcription
-	for rows.Next() {
-		tr := &Transcription{}
-		var streamID, speaker sql.NullString
-		var confidence sql.NullFloat64
-		var endTime sql.NullTime
-
-		if err := rows.Scan(
-			&tr.ID, &tr.SessionID, &streamID, &tr.Provider, &tr.Language,
-			&tr.Text, &confidence, &tr.StartTime, &endTime, &tr.WordCount,
-			&speaker, &tr.IsFinal, &tr.CreatedAt, &tr.UpdatedAt,
-		); err != nil {
-			return nil, fmt.Errorf("failed to scan transcription row: %w", err)
-		}
-
-		if streamID.Valid {
-			val := streamID.String
-			tr.StreamID = &val
-		}
-		if speaker.Valid {
-			val := speaker.String
-			tr.Speaker = &val
-		}
-		if confidence.Valid {
-			val := confidence.Float64
-			tr.Confidence = &val
-		}
-		if endTime.Valid {
-			val := endTime.Time
-			tr.EndTime = &val
-		}
-
-		transcriptions = append(transcriptions, tr)
-	}
-
-	return transcriptions, nil
+	return s, nil
 }
 
-// CDR operations
-
-// CreateCDR creates a new CDR record
-func (r *Repository) CreateCDR(cdr *CDR) error {
-	ctx, cancel := r.db.getContext()
-	defer cancel()
-
-	cdr.ID = uuid.New().String()
-	cdr.CreatedAt = time.Now()
-	cdr.UpdatedAt = time.Now()
-
-	query := `
-		INSERT INTO cdr (
-			id, session_id, call_id, caller_id, callee_id, start_time, end_time,
-			duration, recording_path, recording_size, transcription_id, quality,
-			transport, source_ip, codec, sample_rate, participant_count,
-			stream_count, status, error_message, billing_code, cost_center,
-			vendor_type, ucid, oracle_ucid, conversation_id, cisco_session_id,
-			created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`
-
-	_, err := r.db.db.ExecContext(ctx, query,
-		cdr.ID, cdr.SessionID, cdr.CallID, cdr.CallerID, cdr.CalleeID,
-		cdr.StartTime, cdr.EndTime, cdr.Duration, cdr.RecordingPath,
-		cdr.RecordingSize, cdr.TranscriptionID, cdr.Quality, cdr.Transport,
-		cdr.SourceIP, cdr.Codec, cdr.SampleRate, cdr.ParticipantCount,
-		cdr.StreamCount, cdr.Status, cdr.ErrorMessage, cdr.BillingCode,
-		cdr.CostCenter, cdr.VendorType, cdr.UCID, cdr.OracleUCID,
-		cdr.ConversationID, cdr.CiscoSessionID, cdr.CreatedAt, cdr.UpdatedAt,
-	)
-
-	if err != nil {
-		r.logger.WithError(err).Error("Failed to create CDR")
-		return fmt.Errorf("failed to create CDR: %w", err)
-	}
-
-	r.logger.WithFields(logrus.Fields{
-		"cdr_id":     cdr.ID,
-		"session_id": cdr.SessionID,
-		"call_id":    cdr.CallID,
-		"duration":   cdr.Duration,
-	}).Info("CDR created successfully")
-
-	return nil
-}
-
-// Event operations
-
-// CreateEvent creates a new event record
-func (r *Repository) CreateEvent(event *Event) error {
-	ctx, cancel := r.db.getContext()
-	defer cancel()
-
-	event.ID = uuid.New().String()
-	event.CreatedAt = time.Now()
-
-	var metadataJSON []byte
-	var err error
-	if event.Metadata != nil {
-		metadataJSON, err = json.Marshal(event.Metadata)
-		if err != nil {
-			r.logger.WithError(err).Error("Failed to marshal event metadata")
-			return fmt.Errorf("failed to marshal event metadata: %w", err)
-		}
-	}
-
-	query := `
-		INSERT INTO events (
-			id, session_id, type, level, message, source, source_ip,
-			user_agent, metadata, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`
-
-	_, err = r.db.db.ExecContext(ctx, query,
-		event.ID, event.SessionID, event.Type, event.Level,
-		event.Message, event.Source, event.SourceIP, event.UserAgent,
-		metadataJSON, event.CreatedAt,
-	)
-
-	if err != nil {
-		r.logger.WithError(err).Error("Failed to create event")
-		return fmt.Errorf("failed to create event: %w", err)
-	}
-
-	return nil
-}
-
-// Search operations
-
-// FullTextSearch performs full-text search across sessions, CDRs, and transcriptions
-func (r *Repository) FullTextSearch(query string, entityTypes []string, limit, offset int) ([]*SearchResult, int, error) {
-	ctx, cancel := r.db.getContext()
-	defer cancel()
-
-	// Build search query based on entity types
-	var unionQueries []string
-	var args []interface{}
-
-	if len(entityTypes) == 0 || contains(entityTypes, "session") {
-		unionQueries = append(unionQueries, `
-			SELECT 'session' as type, id as entity_id, call_id as title, 
-				   CONCAT(call_id, ' ', COALESCE(metadata_xml, '')) as content,
-				   start_time as created_at,
-				   MATCH(metadata_xml) AGAINST(? IN NATURAL LANGUAGE MODE) as relevance
-			FROM sessions 
-			WHERE MATCH(metadata_xml) AGAINST(? IN NATURAL LANGUAGE MODE)
-		`)
-		args = append(args, query, query)
-	}
-
-	if len(entityTypes) == 0 || contains(entityTypes, "cdr") {
-		unionQueries = append(unionQueries, `
-			SELECT 'cdr' as type, id as entity_id, call_id as title,
-				   CONCAT(call_id, ' ', caller_id, ' ', callee_id, ' ', COALESCE(error_message, '')) as content,
-				   start_time as created_at,
-				   MATCH(error_message) AGAINST(? IN NATURAL LANGUAGE MODE) as relevance
-			FROM cdr 
-			WHERE MATCH(error_message) AGAINST(? IN NATURAL LANGUAGE MODE)
-		`)
-		args = append(args, query, query)
-	}
-
-	if len(entityTypes) == 0 || contains(entityTypes, "transcription") {
-		unionQueries = append(unionQueries, `
-			SELECT 'transcription' as type, id as entity_id, 
-				   CONCAT('Transcription ', provider) as title,
-				   text as content, start_time as created_at,
-				   MATCH(text) AGAINST(? IN NATURAL LANGUAGE MODE) as relevance
-			FROM transcriptions 
-			WHERE MATCH(text) AGAINST(? IN NATURAL LANGUAGE MODE)
-		`)
-		args = append(args, query, query)
-	}
-
-	if len(unionQueries) == 0 {
-		return []*SearchResult{}, 0, nil
-	}
-
-	// Combine queries
-	fullQuery := strings.Join(unionQueries, " UNION ALL ")
-	fullQuery += " ORDER BY relevance DESC"
-
-	// Get total count
-	// #nosec G201 -- fullQuery is assembled only from the static UNION fragments above; user input is always passed as SQL arguments.
-	countQuery := fmt.Sprintf("SELECT COUNT(*) FROM (%s) as search_results", fullQuery)
-	var total int
-	err := r.db.db.QueryRowContext(ctx, countQuery, args...).Scan(&total)
-	if err != nil {
-		return nil, 0, fmt.Errorf("failed to count search results: %w", err)
-	}
-
-	// Add pagination
-	if limit > 0 {
-		fullQuery += " LIMIT ?"
-		args = append(args, limit)
-	}
-	if offset > 0 {
-		fullQuery += " OFFSET ?"
-		args = append(args, offset)
-	}
-
-	rows, err := r.db.db.QueryContext(ctx, fullQuery, args...)
-	if err != nil {
-		r.logger.WithError(err).Error("Failed to execute search query")
-		return nil, 0, fmt.Errorf("failed to execute search: %w", err)
-	}
-	defer rows.Close()
-
-	var results []*SearchResult
-	for rows.Next() {
-		result := &SearchResult{}
-		err := rows.Scan(
-			&result.Type, &result.EntityID, &result.Title,
-			&result.Content, &result.CreatedAt, &result.Relevance,
-		)
-		if err != nil {
-			r.logger.WithError(err).Error("Failed to scan search result")
-			continue
-		}
-		results = append(results, result)
-	}
-
-	return results, total, nil
-}
-
-// Helper functions
-
-func (r *Repository) buildSessionQuery(filters SessionFilters) (string, []interface{}) {
-	query := `
-		SELECT id, call_id, session_id, status, transport, source_ip, source_port,
-			   local_ip, local_port, start_time, end_time, duration, recording_path,
-			   metadata_xml, sdp, participants, created_at, updated_at
-		FROM sessions
-		WHERE 1=1
-	`
-	var args []interface{}
-
-	if filters.CallID != "" {
-		query += " AND call_id = ?"
-		args = append(args, filters.CallID)
-	}
-
-	if filters.Status != "" {
-		query += " AND status = ?"
-		args = append(args, filters.Status)
-	}
-
-	if filters.Transport != "" {
-		query += " AND transport = ?"
-		args = append(args, filters.Transport)
-	}
-
-	if filters.SourceIP != "" {
-		query += " AND source_ip = ?"
-		args = append(args, filters.SourceIP)
-	}
-
-	if !filters.StartTime.IsZero() {
-		query += " AND start_time >= ?"
-		args = append(args, filters.StartTime)
-	}
-
-	if !filters.EndTime.IsZero() {
-		query += " AND start_time <= ?"
-		args = append(args, filters.EndTime)
-	}
-
-	if filters.MinDuration > 0 {
-		query += " AND duration >= ?"
-		args = append(args, filters.MinDuration)
-	}
-
-	if filters.MaxDuration > 0 {
-		query += " AND duration <= ?"
-		args = append(args, filters.MaxDuration)
-	}
-
-	// Add ordering
-	query += " ORDER BY start_time DESC"
-
-	return query, args
-}
-
-func contains(slice []string, item string) bool {
-	for _, s := range slice {
-		if s == item {
-			return true
-		}
-	}
-	return false
-}
-
-// Filter and result types
-
+// SessionFilters narrows SearchSessions.
 type SessionFilters struct {
+	NodeID      string
 	CallID      string
 	Status      string
 	Transport   string
@@ -807,599 +436,262 @@ type SessionFilters struct {
 	Offset      int
 }
 
-type SearchResult struct {
-	Type      string    `json:"type"`
-	EntityID  string    `json:"entity_id"`
-	Title     string    `json:"title"`
-	Content   string    `json:"content"`
-	CreatedAt time.Time `json:"created_at"`
-	Relevance float64   `json:"relevance"`
-}
-
-// User operations
-
-// CreateUser inserts a user record.
-func (r *Repository) CreateUser(user *User) error {
-	ctx, cancel := r.db.getContext()
+// SearchSessions returns sessions matching the filters, newest first, plus
+// the total number of matches.
+func (r *Repository) SearchSessions(filters SessionFilters) ([]*Session, int, error) {
+	ctx, cancel := r.db.queryContext()
 	defer cancel()
 
-	user.ID = uuid.New().String()
-	now := time.Now()
-	user.CreatedAt = now
-	user.UpdatedAt = now
+	where, args := buildSessionWhere(filters)
 
-	query := `
-		INSERT INTO users (
-			id, username, email, password_hash, role, is_active,
-			last_login, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`
+	var total int
+	// #nosec G202 -- the WHERE clause contains only static fragments and $n placeholders.
+	if err := r.db.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sessions`+where, args...).Scan(&total); err != nil {
+		return nil, 0, fmt.Errorf("count sessions: %w", err)
+	}
 
-	_, err := r.db.db.ExecContext(ctx, query,
-		user.ID, user.Username, user.Email, user.PasswordHash,
-		user.Role, user.IsActive, user.LastLogin, user.CreatedAt, user.UpdatedAt,
-	)
+	query := `SELECT ` + sessionColumns + ` FROM sessions` + where + ` ORDER BY start_time DESC`
+	if filters.Limit > 0 {
+		args = append(args, filters.Limit)
+		query += " LIMIT $" + strconv.Itoa(len(args))
+	}
+	if filters.Offset > 0 {
+		args = append(args, filters.Offset)
+		query += " OFFSET $" + strconv.Itoa(len(args))
+	}
+
+	rows, err := r.db.db.QueryContext(ctx, query, args...)
 	if err != nil {
-		return fmt.Errorf("failed to create user: %w", err)
-	}
-
-	return nil
-}
-
-// GetUserByID retrieves a user by ID.
-func (r *Repository) GetUserByID(id string) (*User, error) {
-	ctx, cancel := r.db.getContext()
-	defer cancel()
-
-	query := `
-		SELECT id, username, email, password_hash, role, is_active,
-		       last_login, created_at, updated_at
-		FROM users WHERE id = ?
-	`
-
-	user := &User{}
-	var lastLogin sql.NullTime
-
-	err := r.db.db.QueryRowContext(ctx, query, id).Scan(
-		&user.ID, &user.Username, &user.Email, &user.PasswordHash,
-		&user.Role, &user.IsActive, &lastLogin, &user.CreatedAt, &user.UpdatedAt,
-	)
-	if err != nil {
-		if err == sql.ErrNoRows {
-			return nil, fmt.Errorf("user not found: %s", id)
-		}
-		return nil, fmt.Errorf("failed to query user: %w", err)
-	}
-
-	if lastLogin.Valid {
-		val := lastLogin.Time
-		user.LastLogin = &val
-	}
-
-	return user, nil
-}
-
-// GetUserByUsername retrieves a user by username.
-func (r *Repository) GetUserByUsername(username string) (*User, error) {
-	ctx, cancel := r.db.getContext()
-	defer cancel()
-
-	query := `
-		SELECT id, username, email, password_hash, role, is_active,
-		       last_login, created_at, updated_at
-		FROM users WHERE username = ?
-	`
-
-	user := &User{}
-	var lastLogin sql.NullTime
-
-	err := r.db.db.QueryRowContext(ctx, query, username).Scan(
-		&user.ID, &user.Username, &user.Email, &user.PasswordHash,
-		&user.Role, &user.IsActive, &lastLogin, &user.CreatedAt, &user.UpdatedAt,
-	)
-	if err != nil {
-		if err == sql.ErrNoRows {
-			return nil, fmt.Errorf("user not found: %s", username)
-		}
-		return nil, fmt.Errorf("failed to query user: %w", err)
-	}
-
-	if lastLogin.Valid {
-		val := lastLogin.Time
-		user.LastLogin = &val
-	}
-
-	return user, nil
-}
-
-// UpdateUser updates user profile details.
-func (r *Repository) UpdateUser(user *User) error {
-	ctx, cancel := r.db.getContext()
-	defer cancel()
-
-	user.UpdatedAt = time.Now()
-
-	query := `
-		UPDATE users SET
-			email = ?, password_hash = ?, role = ?, is_active = ?,
-			last_login = ?, updated_at = ?
-		WHERE id = ?
-	`
-
-	_, err := r.db.db.ExecContext(ctx, query,
-		user.Email, user.PasswordHash, user.Role, user.IsActive,
-		user.LastLogin, user.UpdatedAt, user.ID,
-	)
-	if err != nil {
-		return fmt.Errorf("failed to update user: %w", err)
-	}
-
-	return nil
-}
-
-// DeactivateUser disables a user account.
-func (r *Repository) DeactivateUser(id string) error {
-	ctx, cancel := r.db.getContext()
-	defer cancel()
-
-	query := `
-		UPDATE users SET is_active = FALSE, updated_at = ?
-		WHERE id = ?
-	`
-
-	_, err := r.db.db.ExecContext(ctx, query, time.Now(), id)
-	if err != nil {
-		return fmt.Errorf("failed to deactivate user: %w", err)
-	}
-
-	return nil
-}
-
-// API key operations
-
-// CreateAPIKey inserts a new API key record.
-func (r *Repository) CreateAPIKey(key *APIKey) error {
-	ctx, cancel := r.db.getContext()
-	defer cancel()
-
-	key.ID = uuid.New().String()
-	now := time.Now()
-	key.CreatedAt = now
-	key.UpdatedAt = now
-
-	permissionsJSON, err := json.Marshal(key.Permissions)
-	if err != nil {
-		return fmt.Errorf("failed to marshal permissions: %w", err)
-	}
-
-	query := `
-		INSERT INTO api_keys (
-			id, user_id, name, key_hash, permissions, is_active,
-			expires_at, last_used, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`
-
-	_, err = r.db.db.ExecContext(ctx, query,
-		key.ID, key.UserID, key.Name, key.KeyHash, permissionsJSON,
-		key.IsActive, key.ExpiresAt, key.LastUsed, key.CreatedAt, key.UpdatedAt,
-	)
-	if err != nil {
-		return fmt.Errorf("failed to create API key: %w", err)
-	}
-
-	return nil
-}
-
-// GetAPIKeyByID retrieves an API key by ID.
-func (r *Repository) GetAPIKeyByID(id string) (*APIKey, error) {
-	ctx, cancel := r.db.getContext()
-	defer cancel()
-
-	query := `
-		SELECT id, user_id, name, key_hash, permissions, is_active,
-		       expires_at, last_used, created_at, updated_at
-		FROM api_keys
-		WHERE id = ?
-	`
-
-	key := &APIKey{}
-	var permissionsJSON []byte
-	var expiresAt, lastUsed sql.NullTime
-
-	err := r.db.db.QueryRowContext(ctx, query, id).Scan(
-		&key.ID, &key.UserID, &key.Name, &key.KeyHash, &permissionsJSON,
-		&key.IsActive, &expiresAt, &lastUsed, &key.CreatedAt, &key.UpdatedAt,
-	)
-	if err != nil {
-		if err == sql.ErrNoRows {
-			return nil, fmt.Errorf("api key not found: %s", id)
-		}
-		return nil, fmt.Errorf("failed to query api key: %w", err)
-	}
-
-	if err := json.Unmarshal(permissionsJSON, &key.Permissions); err != nil {
-		return nil, fmt.Errorf("failed to unmarshal permissions: %w", err)
-	}
-	if expiresAt.Valid {
-		val := expiresAt.Time
-		key.ExpiresAt = &val
-	}
-	if lastUsed.Valid {
-		val := lastUsed.Time
-		key.LastUsed = &val
-	}
-
-	return key, nil
-}
-
-// GetAPIKeysByUser returns API keys for a user.
-func (r *Repository) GetAPIKeysByUser(userID string) ([]*APIKey, error) {
-	ctx, cancel := r.db.getContext()
-	defer cancel()
-
-	query := `
-		SELECT id, user_id, name, key_hash, permissions, is_active,
-		       expires_at, last_used, created_at, updated_at
-		FROM api_keys
-		WHERE user_id = ?
-		ORDER BY created_at DESC
-	`
-
-	rows, err := r.db.db.QueryContext(ctx, query, userID)
-	if err != nil {
-		return nil, fmt.Errorf("failed to query api keys: %w", err)
+		return nil, 0, fmt.Errorf("search sessions: %w", err)
 	}
 	defer rows.Close()
 
-	var keys []*APIKey
+	var sessions []*Session
 	for rows.Next() {
-		key := &APIKey{}
-		var permissionsJSON []byte
-		var expiresAt, lastUsed sql.NullTime
+		s, err := scanSession(rows)
+		if err != nil {
+			return nil, 0, fmt.Errorf("scan session: %w", err)
+		}
+		sessions = append(sessions, s)
+	}
+	return sessions, total, rows.Err()
+}
 
+func buildSessionWhere(f SessionFilters) (string, []any) {
+	var conds []string
+	var args []any
+	add := func(cond string, v any) {
+		args = append(args, v)
+		conds = append(conds, strings.Replace(cond, "?", "$"+strconv.Itoa(len(args)), 1))
+	}
+	if f.NodeID != "" {
+		add("node_id = ?", f.NodeID)
+	}
+	if f.CallID != "" {
+		add("call_id = ?", f.CallID)
+	}
+	if f.Status != "" {
+		add("status = ?", f.Status)
+	}
+	if f.Transport != "" {
+		add("transport = ?", f.Transport)
+	}
+	if f.SourceIP != "" {
+		add("source_ip = ?", f.SourceIP)
+	}
+	if !f.StartTime.IsZero() {
+		add("start_time >= ?", f.StartTime)
+	}
+	if !f.EndTime.IsZero() {
+		add("start_time <= ?", f.EndTime)
+	}
+	if f.MinDuration > 0 {
+		add("duration >= ?", f.MinDuration)
+	}
+	if f.MaxDuration > 0 {
+		add("duration <= ?", f.MaxDuration)
+	}
+	if len(conds) == 0 {
+		return "", nil
+	}
+	return " WHERE " + strings.Join(conds, " AND "), args
+}
+
+// GetParticipantsBySession returns the participants of a session (by UUID).
+func (r *Repository) GetParticipantsBySession(sessionID string) ([]*Participant, error) {
+	ctx, cancel := r.db.queryContext()
+	defer cancel()
+
+	rows, err := r.db.db.QueryContext(ctx, `
+		SELECT id, session_id, participant_id, type, name_id, display_name,
+		       aor, stream_id, join_time, leave_time, created_at, updated_at
+		FROM participants WHERE session_id = $1 ORDER BY join_time, participant_id`, sessionID)
+	if err != nil {
+		return nil, fmt.Errorf("query participants: %w", err)
+	}
+	defer rows.Close()
+
+	var out []*Participant
+	for rows.Next() {
+		p := &Participant{}
 		if err := rows.Scan(
-			&key.ID, &key.UserID, &key.Name, &key.KeyHash, &permissionsJSON,
-			&key.IsActive, &expiresAt, &lastUsed, &key.CreatedAt, &key.UpdatedAt,
+			&p.ID, &p.SessionID, &p.ParticipantID, &p.Type, &p.NameID, &p.DisplayName,
+			&p.AOR, &p.StreamID, &p.JoinTime, &p.LeaveTime, &p.CreatedAt, &p.UpdatedAt,
 		); err != nil {
-			return nil, fmt.Errorf("failed to scan api key row: %w", err)
+			return nil, fmt.Errorf("scan participant: %w", err)
 		}
-
-		if err := json.Unmarshal(permissionsJSON, &key.Permissions); err != nil {
-			return nil, fmt.Errorf("failed to unmarshal permissions: %w", err)
-		}
-		if expiresAt.Valid {
-			val := expiresAt.Time
-			key.ExpiresAt = &val
-		}
-		if lastUsed.Valid {
-			val := lastUsed.Time
-			key.LastUsed = &val
-		}
-
-		keys = append(keys, key)
+		out = append(out, p)
 	}
-
-	return keys, nil
+	return out, rows.Err()
 }
 
-// DeactivateAPIKey marks an API key inactive.
-func (r *Repository) DeactivateAPIKey(id string) error {
-	ctx, cancel := r.db.getContext()
+// GetStreamsBySession returns the streams of a session (by UUID).
+func (r *Repository) GetStreamsBySession(sessionID string) ([]*Stream, error) {
+	ctx, cancel := r.db.queryContext()
 	defer cancel()
 
-	query := `
-		UPDATE api_keys SET is_active = FALSE, updated_at = ?, last_used = ?
-		WHERE id = ?
-	`
-
-	now := time.Now()
-	_, err := r.db.db.ExecContext(ctx, query, now, now, id)
+	rows, err := r.db.db.QueryContext(ctx, `
+		SELECT id, session_id, stream_id, label, mode, direction, codec, sample_rate,
+		       channels, recording_path, start_time, end_time, packet_count, byte_count,
+		       created_at, updated_at
+		FROM streams WHERE session_id = $1 ORDER BY start_time, stream_id`, sessionID)
 	if err != nil {
-		return fmt.Errorf("failed to deactivate api key: %w", err)
+		return nil, fmt.Errorf("query streams: %w", err)
 	}
+	defer rows.Close()
 
-	return nil
-}
-
-// DeleteAPIKey removes an API key permanently.
-func (r *Repository) DeleteAPIKey(id string) error {
-	ctx, cancel := r.db.getContext()
-	defer cancel()
-
-	_, err := r.db.db.ExecContext(ctx, `DELETE FROM api_keys WHERE id = ?`, id)
-	if err != nil {
-		return fmt.Errorf("failed to delete api key: %w", err)
-	}
-
-	return nil
-}
-
-// Search index maintenance
-
-// UpsertSearchIndex creates or updates a search index entry.
-func (r *Repository) UpsertSearchIndex(entry *SearchIndex) error {
-	ctx, cancel := r.db.getContext()
-	defer cancel()
-
-	if entry.ID == "" {
-		entry.ID = uuid.New().String()
-	}
-	if entry.CreatedAt.IsZero() {
-		entry.CreatedAt = time.Now()
-	}
-	entry.UpdatedAt = time.Now()
-
-	query := `
-		INSERT INTO search_index (
-			id, type, entity_id, content, metadata, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?)
-		ON DUPLICATE KEY UPDATE
-			content = VALUES(content),
-			metadata = VALUES(metadata),
-			updated_at = VALUES(updated_at)
-	`
-
-	_, err := r.db.db.ExecContext(ctx, query,
-		entry.ID, entry.Type, entry.EntityID,
-		entry.Content, entry.Metadata, entry.CreatedAt, entry.UpdatedAt,
-	)
-	if err != nil {
-		return fmt.Errorf("failed to upsert search index: %w", err)
-	}
-
-	return nil
-}
-
-// DeleteSearchIndexByEntity removes search index entries for an entity.
-func (r *Repository) DeleteSearchIndexByEntity(entityID string) error {
-	ctx, cancel := r.db.getContext()
-	defer cancel()
-
-	_, err := r.db.db.ExecContext(ctx, `DELETE FROM search_index WHERE entity_id = ?`, entityID)
-	if err != nil {
-		return fmt.Errorf("failed to delete search index entries: %w", err)
-	}
-
-	return nil
-}
-
-// GetSessionByCallID retrieves the latest session associated with a call ID.
-func (r *Repository) GetSessionByCallID(callID string) (*Session, error) {
-	ctx, cancel := r.db.getContext()
-	defer cancel()
-
-	query := `SELECT id, call_id, session_id, status, transport, source_ip, source_port,
-	local_ip, local_port, start_time, end_time, duration, recording_path, metadata_xml,
-	sdp, participants, created_at, updated_at FROM sessions WHERE call_id = ? ORDER BY start_time DESC LIMIT 1`
-
-	row := r.db.db.QueryRowContext(ctx, query, callID)
-	session := &Session{}
-	var (
-		endTime       sql.NullTime
-		duration      sql.NullInt64
-		recordingPath sql.NullString
-		metadataXML   sql.NullString
-		sdp           sql.NullString
-	)
-
-	if err := row.Scan(
-		&session.ID,
-		&session.CallID,
-		&session.SessionID,
-		&session.Status,
-		&session.Transport,
-		&session.SourceIP,
-		&session.SourcePort,
-		&session.LocalIP,
-		&session.LocalPort,
-		&session.StartTime,
-		&endTime,
-		&duration,
-		&recordingPath,
-		&metadataXML,
-		&sdp,
-		&session.Participants,
-		&session.CreatedAt,
-		&session.UpdatedAt,
-	); err != nil {
-		if err == sql.ErrNoRows {
-			return nil, fmt.Errorf("session not found for call %s", callID)
-		}
-		return nil, fmt.Errorf("failed to fetch session: %w", err)
-	}
-
-	if endTime.Valid {
-		session.EndTime = &endTime.Time
-	}
-	if duration.Valid {
-		value := duration.Int64
-		session.Duration = &value
-	}
-	if recordingPath.Valid {
-		session.RecordingPath = recordingPath.String
-	}
-	if metadataXML.Valid {
-		value := metadataXML.String
-		session.MetadataXML = &value
-	}
-	if sdp.Valid {
-		value := sdp.String
-		session.SDP = &value
-	}
-
-	return session, nil
-}
-
-// GetCDRByCallID fetches a CDR entry for the specified call ID.
-func (r *Repository) GetCDRByCallID(callID string) (*CDR, error) {
-	ctx, cancel := r.db.getContext()
-	defer cancel()
-
-	query := `SELECT id, session_id, call_id, caller_id, callee_id, start_time, end_time, duration,
-	recording_path, recording_size, transcription_id, quality, transport, source_ip, codec, sample_rate,
-	participant_count, stream_count, status, error_message, billing_code, cost_center, created_at, updated_at
-	FROM cdr WHERE call_id = ? LIMIT 1`
-
-	row := r.db.db.QueryRowContext(ctx, query, callID)
-	cdr := &CDR{}
-	var (
-		callerID      sql.NullString
-		calleeID      sql.NullString
-		endTime       sql.NullTime
-		duration      sql.NullInt64
-		recordingPath sql.NullString
-		recordingSize sql.NullInt64
-		transcription sql.NullString
-		quality       sql.NullFloat64
-		codec         sql.NullString
-		sampleRate    sql.NullInt64
-		errorMessage  sql.NullString
-		billingCode   sql.NullString
-		costCenter    sql.NullString
-	)
-
-	if err := row.Scan(
-		&cdr.ID,
-		&cdr.SessionID,
-		&cdr.CallID,
-		&callerID,
-		&calleeID,
-		&cdr.StartTime,
-		&endTime,
-		&duration,
-		&recordingPath,
-		&recordingSize,
-		&transcription,
-		&quality,
-		&cdr.Transport,
-		&cdr.SourceIP,
-		&codec,
-		&sampleRate,
-		&cdr.ParticipantCount,
-		&cdr.StreamCount,
-		&cdr.Status,
-		&errorMessage,
-		&billingCode,
-		&costCenter,
-		&cdr.CreatedAt,
-		&cdr.UpdatedAt,
-	); err != nil {
-		if err == sql.ErrNoRows {
-			return nil, fmt.Errorf("cdr not found for call %s", callID)
-		}
-		return nil, fmt.Errorf("failed to fetch cdr: %w", err)
-	}
-
-	if callerID.Valid {
-		cdr.CallerID = &callerID.String
-	}
-	if calleeID.Valid {
-		cdr.CalleeID = &calleeID.String
-	}
-	if endTime.Valid {
-		cdr.EndTime = &endTime.Time
-	}
-	if duration.Valid {
-		value := duration.Int64
-		cdr.Duration = &value
-	}
-	if recordingPath.Valid {
-		cdr.RecordingPath = recordingPath.String
-	}
-	if recordingSize.Valid {
-		value := recordingSize.Int64
-		cdr.RecordingSize = &value
-	}
-	if transcription.Valid {
-		cdr.TranscriptionID = &transcription.String
-	}
-	if quality.Valid {
-		value := quality.Float64
-		cdr.Quality = &value
-	}
-	if codec.Valid {
-		cdr.Codec = &codec.String
-	}
-	if sampleRate.Valid {
-		value := int(sampleRate.Int64)
-		cdr.SampleRate = &value
-	}
-	if errorMessage.Valid {
-		cdr.ErrorMessage = &errorMessage.String
-	}
-	if billingCode.Valid {
-		cdr.BillingCode = &billingCode.String
-	}
-	if costCenter.Valid {
-		cdr.CostCenter = &costCenter.String
-	}
-
-	return cdr, nil
-}
-
-// DeleteCallData removes all persisted information for a call.
-func (r *Repository) DeleteCallData(callID string) error {
-	ctx, cancel := r.db.getContext()
-	defer cancel()
-
-	tx, err := r.db.db.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("failed to begin transaction: %w", err)
-	}
-
-	var sessionIDs []string
-	rows, err := tx.QueryContext(ctx, `SELECT id FROM sessions WHERE call_id = ?`, callID)
-	if err != nil {
-		tx.Rollback()
-		return fmt.Errorf("failed to query sessions: %w", err)
-	}
+	var out []*Stream
 	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err == nil {
-			sessionIDs = append(sessionIDs, id)
+		s := &Stream{}
+		if err := rows.Scan(
+			&s.ID, &s.SessionID, &s.StreamID, &s.Label, &s.Mode, &s.Direction, &s.Codec,
+			&s.SampleRate, &s.Channels, &s.RecordingPath, &s.StartTime, &s.EndTime,
+			&s.PacketCount, &s.ByteCount, &s.CreatedAt, &s.UpdatedAt,
+		); err != nil {
+			return nil, fmt.Errorf("scan stream: %w", err)
 		}
+		out = append(out, s)
 	}
-	rows.Close()
+	return out, rows.Err()
+}
 
-	for _, sessionID := range sessionIDs {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM transcriptions WHERE session_id = ?`, sessionID); err != nil {
-			tx.Rollback()
-			return fmt.Errorf("failed to delete transcriptions: %w", err)
-		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM participants WHERE session_id = ?`, sessionID); err != nil {
-			tx.Rollback()
-			return fmt.Errorf("failed to delete participants: %w", err)
-		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM streams WHERE session_id = ?`, sessionID); err != nil {
-			tx.Rollback()
-			return fmt.Errorf("failed to delete streams: %w", err)
-		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM events WHERE session_id = ?`, sessionID); err != nil {
-			tx.Rollback()
-			return fmt.Errorf("failed to delete events: %w", err)
-		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM search_index WHERE entity_id = ?`, sessionID); err != nil {
-			tx.Rollback()
-			return fmt.Errorf("failed to delete search index entries: %w", err)
-		}
-	}
+// GetTranscriptionsBySession returns the transcriptions of a session (by UUID).
+func (r *Repository) GetTranscriptionsBySession(sessionID string) ([]*Transcription, error) {
+	ctx, cancel := r.db.queryContext()
+	defer cancel()
 
-	if _, err := tx.ExecContext(ctx, `DELETE FROM cdr WHERE call_id = ?`, callID); err != nil {
-		tx.Rollback()
-		return fmt.Errorf("failed to delete cdr: %w", err)
+	rows, err := r.db.db.QueryContext(ctx, `
+		SELECT id, session_id, stream_id, provider, language, text, confidence,
+		       start_time, end_time, word_count, speaker, is_final, created_at, updated_at
+		FROM transcriptions WHERE session_id = $1 ORDER BY start_time`, sessionID)
+	if err != nil {
+		return nil, fmt.Errorf("query transcriptions: %w", err)
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE call_id = ?`, callID); err != nil {
-		tx.Rollback()
-		return fmt.Errorf("failed to delete sessions: %w", err)
-	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM search_index WHERE entity_id = ?`, callID); err != nil {
-		tx.Rollback()
-		return fmt.Errorf("failed to delete call search index entries: %w", err)
-	}
+	defer rows.Close()
 
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("failed to commit deletion: %w", err)
+	var out []*Transcription
+	for rows.Next() {
+		t := &Transcription{}
+		if err := rows.Scan(
+			&t.ID, &t.SessionID, &t.StreamID, &t.Provider, &t.Language, &t.Text, &t.Confidence,
+			&t.StartTime, &t.EndTime, &t.WordCount, &t.Speaker, &t.IsFinal, &t.CreatedAt, &t.UpdatedAt,
+		); err != nil {
+			return nil, fmt.Errorf("scan transcription: %w", err)
+		}
+		out = append(out, t)
 	}
+	return out, rows.Err()
+}
 
-	return nil
+// GetCDRByCallID returns the latest CDR for a SIP Call-ID.
+func (r *Repository) GetCDRByCallID(callID string) (*CDR, error) {
+	ctx, cancel := r.db.queryContext()
+	defer cancel()
+
+	c := &CDR{}
+	var recordingPath, sourceIP sql.NullString
+	var vendorJSON []byte
+	err := r.db.db.QueryRowContext(ctx, `
+		SELECT id, session_id, node_id, call_id, caller_id, callee_id, start_time, end_time,
+		       duration, recording_path, recording_size, transcription_id, quality,
+		       transport, source_ip, codec, sample_rate, participant_count, stream_count,
+		       status, error_message, billing_code, cost_center, vendor_type, ucid,
+		       oracle_ucid, conversation_id, cisco_session_id, vendor_metadata,
+		       created_at, updated_at
+		FROM cdr WHERE call_id = $1 ORDER BY start_time DESC LIMIT 1`, callID).Scan(
+		&c.ID, &c.SessionID, &c.NodeID, &c.CallID, &c.CallerID, &c.CalleeID, &c.StartTime, &c.EndTime,
+		&c.Duration, &recordingPath, &c.RecordingSize, &c.TranscriptionID, &c.Quality,
+		&c.Transport, &sourceIP, &c.Codec, &c.SampleRate, &c.ParticipantCount, &c.StreamCount,
+		&c.Status, &c.ErrorMessage, &c.BillingCode, &c.CostCenter, &c.VendorType, &c.UCID,
+		&c.OracleUCID, &c.ConversationID, &c.CiscoSessionID, &vendorJSON,
+		&c.CreatedAt, &c.UpdatedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("cdr for call %s: %w", callID, ErrNotFound)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get cdr by call ID: %w", err)
+	}
+	c.RecordingPath = recordingPath.String
+	c.SourceIP = sourceIP.String
+	if len(vendorJSON) > 0 {
+		var vm map[string]string
+		if err := json.Unmarshal(vendorJSON, &vm); err != nil {
+			return nil, fmt.Errorf("decode cdr vendor metadata: %w", err)
+		}
+		c.setVendorMetadata(vm)
+	}
+	return c, nil
+}
+
+// DeleteCallData removes everything persisted for a SIP Call-ID (GDPR erase).
+// Participants, streams, transcriptions and CDRs go with their session via
+// ON DELETE CASCADE; events are deleted explicitly because their foreign key
+// only nulls the reference.
+func (r *Repository) DeleteCallData(callID string) error {
+	ctx, cancel := r.db.queryContext()
+	defer cancel()
+
+	return r.inTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx,
+			`DELETE FROM events WHERE session_id IN (SELECT id FROM sessions WHERE call_id = $1)`, callID); err != nil {
+			return fmt.Errorf("delete events: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM cdr WHERE call_id = $1`, callID); err != nil {
+			return fmt.Errorf("delete cdr: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE call_id = $1`, callID); err != nil {
+			return fmt.Errorf("delete sessions: %w", err)
+		}
+		return nil
+	})
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+func stampCreated(created, updated *time.Time, now time.Time) {
+	if created.IsZero() {
+		*created = now
+	}
+	if updated.IsZero() {
+		*updated = now
+	}
+}
+
+// nullString maps "" to SQL NULL.
+func nullString(s string) any {
+	if s == "" {
+		return nil
+	}
+	return s
+}
+
+// nullInt maps 0 to SQL NULL.
+func nullInt(n int) any {
+	if n == 0 {
+		return nil
+	}
+	return n
 }

@@ -102,6 +102,12 @@ var (
 	VendorSessionsTotal       *prometheus.CounterVec
 	VendorMetadataExtractions *prometheus.CounterVec
 	VendorHeaderParseErrors   *prometheus.CounterVec
+
+	// Database persistence (async CDR/session writer)
+	DBWritesTotal     *prometheus.CounterVec
+	DBWriteRetries    *prometheus.CounterVec
+	DBWriteDuration   *prometheus.HistogramVec
+	DBWriteQueueDepth prometheus.Gauge
 )
 
 // Init initializes all metrics and registers them with Prometheus
@@ -594,6 +600,38 @@ func Init(logger *logrus.Logger) {
 			[]string{"vendor_type", "header"},
 		)
 
+		DBWritesTotal = prometheus.NewCounterVec(
+			prometheus.CounterOpts{
+				Name: "siprec_db_writes_total",
+				Help: "Database writes by operation and result (success, failed, dropped, skipped, abandoned)",
+			},
+			[]string{"op", "result"},
+		)
+
+		DBWriteRetries = prometheus.NewCounterVec(
+			prometheus.CounterOpts{
+				Name: "siprec_db_write_retries_total",
+				Help: "Database write attempts that failed with a transient error and were retried",
+			},
+			[]string{"op"},
+		)
+
+		DBWriteDuration = prometheus.NewHistogramVec(
+			prometheus.HistogramOpts{
+				Name:    "siprec_db_write_duration_seconds",
+				Help:    "Duration of successful database write transactions",
+				Buckets: prometheus.ExponentialBuckets(0.001, 2, 14),
+			},
+			[]string{"op"},
+		)
+
+		DBWriteQueueDepth = prometheus.NewGauge(
+			prometheus.GaugeOpts{
+				Name: "siprec_db_write_queue_depth",
+				Help: "Database writes waiting in the async queue",
+			},
+		)
+
 		// Register all metrics
 		registry.MustRegister(
 			// RTP metrics
@@ -682,6 +720,12 @@ func Init(logger *logrus.Logger) {
 			VendorSessionsTotal,
 			VendorMetadataExtractions,
 			VendorHeaderParseErrors,
+
+			// Database persistence
+			DBWritesTotal,
+			DBWriteRetries,
+			DBWriteDuration,
+			DBWriteQueueDepth,
 		)
 
 		logger.Info("Prometheus metrics initialized")
@@ -920,5 +964,33 @@ func RecordSIPAuthFailure(reason string) {
 func RecordSIPRateLimited(method string) {
 	if metricsEnabled {
 		SIPRateLimitedTotal.WithLabelValues(method).Inc()
+	}
+}
+
+// RecordDBWrite counts a database write outcome for the async writer.
+func RecordDBWrite(op, result string) {
+	if metricsEnabled && DBWritesTotal != nil {
+		DBWritesTotal.WithLabelValues(op, result).Inc()
+	}
+}
+
+// RecordDBWriteRetry counts a retried database write attempt.
+func RecordDBWriteRetry(op string) {
+	if metricsEnabled && DBWriteRetries != nil {
+		DBWriteRetries.WithLabelValues(op).Inc()
+	}
+}
+
+// ObserveDBWriteDuration records the duration of a successful database write.
+func ObserveDBWriteDuration(op string, d time.Duration) {
+	if metricsEnabled && DBWriteDuration != nil {
+		DBWriteDuration.WithLabelValues(op).Observe(d.Seconds())
+	}
+}
+
+// SetDBWriteQueueDepth sets the number of queued database writes.
+func SetDBWriteQueueDepth(n int) {
+	if metricsEnabled && DBWriteQueueDepth != nil {
+		DBWriteQueueDepth.Set(float64(n))
 	}
 }

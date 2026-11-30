@@ -5,7 +5,6 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -82,7 +81,7 @@ var (
 
 	tracingShutdown     = func(ctx context.Context) error { return nil }
 	analyticsDispatcher *analytics.Dispatcher
-	dbConn              *database.MySQLDatabase
+	dbConn              *database.DB
 	dbRepo              *database.Repository
 	cdrService          *cdr.CDRService
 	gdprService         *compliance.GDPRService
@@ -650,18 +649,30 @@ func initialize() error {
 	tracingShutdown = shutdownTracing
 
 	if appConfig.Database.Enabled {
-		dbConn, dbRepo, err = database.InitializeDatabase(logger)
+		// Fail fast: with DATABASE_ENABLED=true the server does not start
+		// unless PostgreSQL is reachable and the schema is current.
+		dbConn, dbRepo, err = database.InitializeDatabase(rootCtx, logger)
 		if err != nil {
-			if errors.Is(err, database.ErrMySQLDisabled) {
-				logger.Warn("Database enabled but binary built without MySQL support; continuing without database persistence")
-			} else {
-				return fmt.Errorf("failed to initialize database: %w", err)
-			}
-		} else {
-			logger.Info("Database connection established")
-			cdrService = cdr.NewCDRService(dbRepo, cdr.CDRConfig{}, logger)
-			logger.Info("CDR service initialized")
+			return fmt.Errorf("failed to initialize database: %w", err)
 		}
+		dbCfg := dbConn.Config()
+
+		recoverCtx, recoverCancel := context.WithTimeout(rootCtx, dbCfg.QueryTimeout)
+		if n, err := dbRepo.MarkInterruptedSessions(recoverCtx, dbCfg.NodeID); err != nil {
+			logger.WithError(err).Warn("Failed to close sessions left active by a previous run")
+		} else if n > 0 {
+			logger.WithFields(logrus.Fields{"sessions": n, "node_id": dbCfg.NodeID}).
+				Warn("Marked sessions left active by a previous run as terminated")
+		}
+		recoverCancel()
+
+		cdrService = cdr.NewCDRService(dbRepo, cdr.CDRConfig{
+			NodeID:           dbCfg.NodeID,
+			WriteQueueSize:   dbCfg.WriteQueueSize,
+			WriteWorkers:     dbCfg.WriteWorkers,
+			WriteTimeout:     dbCfg.ConnectTimeout + 2*dbCfg.QueryTimeout,
+			StoreRawMetadata: dbCfg.StoreRawMetadata,
+		}, logger)
 	} else {
 		logger.Debug("Database persistence disabled by configuration")
 	}

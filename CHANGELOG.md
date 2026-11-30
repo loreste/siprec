@@ -6,6 +6,8 @@ All notable changes to IZI SIPREC will be documented in this file.
 
 ### Fixed
 
+- Database persistence now works: sessions, participants, per-leg streams (with WAV paths) and CDRs (with caller/callee when known) are written through a bounded async queue that never blocks SIP handling, retries transient failures, and drains on shutdown. Previously the server failed to start with `DATABASE_ENABLED=true`, and CDR inserts violated their foreign key.
+- Ended calls no longer leak their in-memory CDR when the database write fails.
 - Prepare and verify every release asset before publishing an immutable release; Helm upload failures now block publication.
 - Inject version, commit, and build time into actual runtime metadata, expose `--version` JSON, and verify portable and Docker artifacts before publication.
 - Document that portable binary archives lack Opus/G.729 decoding and include build notes in the archives.
@@ -13,6 +15,7 @@ All notable changes to IZI SIPREC will be documented in this file.
 
 ### Changed
 
+- **Database persistence moves from MySQL to PostgreSQL 13+** (pure-Go pgx driver; the `mysql` build tag is gone). siprec owns one schema (`DB_SCHEMA`, default `siprec`) so the database can be remote and shared with other applications. Migrations are embedded, transactional, versioned in `schema_migrations` and serialised across nodes with an advisory lock. New variables: `DB_SCHEMA`, `DB_SSL_ROOT_CERT`, `DB_SSL_CERT`, `DB_SSL_KEY`, `DB_TARGET_SESSION_ATTRS`, `DB_PASSWORD_FILE`, `DB_CONNECT_TIMEOUT`, `DB_QUERY_TIMEOUT`, `DB_AUTO_MIGRATE`, `DB_NODE_ID`, `DB_WRITE_QUEUE_SIZE`, `DB_WRITE_WORKERS`, `DB_STORE_RAW_METADATA`; `DB_PORT` defaults to 5432; `DB_CHARSET`, `DB_PARSE_TIME` and `DB_TIMEZONE` are removed. The users, API keys and search-index tables are no longer created.
 - Upgrade sipgo from v1.6.0 to v1.7.3.
 - Update all Go module dependencies (grpc v1.85.0, pion transport v4.1.3, golang.org/x/crypto v0.59.0, and others).
 

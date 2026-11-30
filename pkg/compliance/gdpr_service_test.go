@@ -53,11 +53,16 @@ func (m *mockRecordingStorage) KeepLocalCopy() bool {
 // Mock database repository for testing
 type mockRepository struct {
 	cdr       *database.CDR
+	session   *database.Session
+	streams   []*database.Stream
 	deleteErr error
 }
 
 func (m *mockRepository) GetSessionByCallID(callID string) (*database.Session, error) {
-	return nil, nil
+	if m.session == nil {
+		return nil, fmt.Errorf("session not found for call %s", callID)
+	}
+	return m.session, nil
 }
 
 func (m *mockRepository) GetParticipantsBySession(sessionID string) ([]*database.Participant, error) {
@@ -65,7 +70,7 @@ func (m *mockRepository) GetParticipantsBySession(sessionID string) ([]*database
 }
 
 func (m *mockRepository) GetStreamsBySession(sessionID string) ([]*database.Stream, error) {
-	return nil, nil
+	return m.streams, nil
 }
 
 func (m *mockRepository) GetTranscriptionsBySession(sessionID string) ([]*database.Transcription, error) {
@@ -105,6 +110,32 @@ func TestGDPRService_EraseCallData_DeletesLocalRecordings(t *testing.T) {
 	// Verify file was deleted
 	_, err = os.Stat(recording)
 	assert.True(t, os.IsNotExist(err), "recording should be deleted")
+}
+
+func TestGDPRService_EraseCallData_DeletesEveryLegRecording(t *testing.T) {
+	tmpDir := t.TempDir()
+	leg0 := filepath.Join(tmpDir, "B2B123leg0.wav")
+	leg1 := filepath.Join(tmpDir, "B2B123leg1.wav")
+	for _, p := range []string{leg0, leg1} {
+		require.NoError(t, os.WriteFile(p, []byte("audio"), 0o600))
+	}
+
+	// Per-leg recording (no combined file): the CDR only points at leg0.
+	mockRepo := &mockRepository{
+		cdr:     &database.CDR{CallID: "B2B.123", RecordingPath: leg0},
+		session: &database.Session{ID: "11111111-1111-1111-1111-111111111111", CallID: "B2B.123", RecordingPath: leg0},
+		streams: []*database.Stream{{RecordingPath: &leg0}, {RecordingPath: &leg1}},
+	}
+	storage := &mockRecordingStorage{}
+	service := NewGDPRService(mockRepo, tmpDir, storage, logrus.New())
+
+	require.NoError(t, service.EraseCallData("B2B.123"))
+
+	for _, p := range []string{leg0, leg1} {
+		_, err := os.Stat(p)
+		assert.True(t, os.IsNotExist(err), "%s should be deleted", p)
+	}
+	assert.Len(t, storage.deletedCalls, 2, "each distinct file is deleted from remote storage once")
 }
 
 func TestGDPRService_EraseCallData_DeletesRemoteCopies(t *testing.T) {

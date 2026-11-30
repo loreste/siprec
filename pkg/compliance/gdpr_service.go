@@ -182,16 +182,15 @@ func (s *GDPRService) EraseCallData(callID string) error {
 		return fmt.Errorf("repository unavailable")
 	}
 
-	var recordingPath string
-	if cdr, err := s.repo.GetCDRByCallID(callID); err == nil && cdr != nil {
-		recordingPath = cdr.RecordingPath
-	}
+	// Collect every recording file before the rows are deleted: the combined
+	// file (CDR/session) and each per-leg file (streams).
+	recordingPaths := s.recordingPaths(callID)
 
 	if err := s.repo.DeleteCallData(callID); err != nil {
 		return err
 	}
 
-	if recordingPath != "" {
+	for _, recordingPath := range recordingPaths {
 		if err := os.Remove(recordingPath); err != nil && !os.IsNotExist(err) {
 			s.logger.WithError(err).WithField("path", recordingPath).Warn("Failed to delete recording file during GDPR erase")
 		}
@@ -204,4 +203,33 @@ func (s *GDPRService) EraseCallData(callID string) error {
 
 	s.logger.WithField("call_id", callID).Info("GDPR erase completed")
 	return nil
+}
+
+// recordingPaths returns the distinct recording files persisted for a call:
+// the CDR's and session's recording_path (combined file or first leg) and
+// every stream's per-leg file.
+func (s *GDPRService) recordingPaths(callID string) []string {
+	seen := map[string]bool{}
+	var paths []string
+	add := func(p string) {
+		if p != "" && !seen[p] {
+			seen[p] = true
+			paths = append(paths, p)
+		}
+	}
+
+	if cdr, err := s.repo.GetCDRByCallID(callID); err == nil && cdr != nil {
+		add(cdr.RecordingPath)
+	}
+	if session, err := s.repo.GetSessionByCallID(callID); err == nil && session != nil {
+		add(session.RecordingPath)
+		if streams, err := s.repo.GetStreamsBySession(session.ID); err == nil {
+			for _, st := range streams {
+				if st != nil && st.RecordingPath != nil {
+					add(*st.RecordingPath)
+				}
+			}
+		}
+	}
+	return paths
 }

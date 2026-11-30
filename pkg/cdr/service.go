@@ -11,23 +11,29 @@ import (
 	"siprec-server/pkg/database"
 	"siprec-server/pkg/pii"
 
-	"github.com/google/uuid"
 	"github.com/sirupsen/logrus"
 )
 
-// CDRService handles Call Data Record generation and management
+// CDRService tracks active calls in memory and persists sessions,
+// participants, streams and CDRs through an async writer, so database latency
+// or outages never block SIP handling.
 type CDRService struct {
-	repo         *database.Repository
-	logger       *logrus.Logger
-	activeCDRs   map[string]*database.CDR
-	mutex        sync.RWMutex
-	exportPath   string
-	exportFormat string
-	autoExport   bool
-	batchSize    int
-	piiDetector  *pii.PIIDetector
-	piiRedactCDR bool
-	stopCh       chan struct{} // signals auto-export goroutine to exit
+	store            Store
+	writer           *asyncWriter
+	logger           *logrus.Logger
+	activeCDRs       map[string]*activeCall // keyed by recording session ID
+	mutex            sync.RWMutex
+	nodeID           string
+	storeRawMetadata bool
+	drainTimeout     time.Duration
+	exportPath       string
+	exportFormat     string
+	autoExport       bool
+	batchSize        int
+	piiDetector      *pii.PIIDetector
+	piiRedactCDR     bool
+	stopCh           chan struct{} // signals auto-export goroutine to exit
+	closeOnce        sync.Once
 }
 
 // CDRConfig holds CDR service configuration
@@ -38,22 +44,52 @@ type CDRConfig struct {
 	BatchSize      int
 	ExportInterval time.Duration
 	PIIDetector    *pii.PIIDetector // Optional PII detector for redacting CDR fields
-	PIIRedactCDR   bool             // Enable PII redaction for CallerID/CalleeID
+	PIIRedactCDR   bool             // Enable PII redaction for CallerID/CalleeID, participant names/AORs and stored rs-metadata
+
+	// NodeID identifies this siprec instance in persisted rows.
+	NodeID string
+	// WriteQueueSize is the async write queue capacity (default 1000).
+	WriteQueueSize int
+	// WriteWorkers is the number of writer goroutines (default 4).
+	WriteWorkers int
+	// WriteTimeout bounds one attempt of one write transaction (default 20s).
+	WriteTimeout time.Duration
+	// DrainTimeout bounds how long Close waits for queued writes (default 10s).
+	DrainTimeout time.Duration
+	// StoreRawMetadata stores the rs-metadata XML and SDP on the session row.
+	StoreRawMetadata bool
 }
 
-// NewCDRService creates a new CDR service
-func NewCDRService(repo *database.Repository, config CDRConfig, logger *logrus.Logger) *CDRService {
+// NewCDRService creates a new CDR service. store may be nil, in which case
+// CDRs are tracked in memory only.
+func NewCDRService(store Store, config CDRConfig, logger *logrus.Logger) *CDRService {
+	if config.DrainTimeout <= 0 {
+		config.DrainTimeout = 10 * time.Second
+	}
+	if config.WriteQueueSize <= 0 {
+		config.WriteQueueSize = 1000
+	}
+	if config.WriteWorkers <= 0 {
+		config.WriteWorkers = 4
+	}
+
 	service := &CDRService{
-		repo:         repo,
-		logger:       logger,
-		activeCDRs:   make(map[string]*database.CDR),
-		exportPath:   config.ExportPath,
-		exportFormat: config.ExportFormat,
-		autoExport:   config.AutoExport,
-		batchSize:    config.BatchSize,
-		piiDetector:  config.PIIDetector,
-		piiRedactCDR: config.PIIRedactCDR,
-		stopCh:       make(chan struct{}),
+		store:            store,
+		logger:           logger,
+		activeCDRs:       make(map[string]*activeCall),
+		nodeID:           config.NodeID,
+		storeRawMetadata: config.StoreRawMetadata,
+		drainTimeout:     config.DrainTimeout,
+		exportPath:       config.ExportPath,
+		exportFormat:     config.ExportFormat,
+		autoExport:       config.AutoExport,
+		batchSize:        config.BatchSize,
+		piiDetector:      config.PIIDetector,
+		piiRedactCDR:     config.PIIRedactCDR,
+		stopCh:           make(chan struct{}),
+	}
+	if store != nil {
+		service.writer = newAsyncWriter(store, logger, config.WriteQueueSize, config.WriteWorkers, config.WriteTimeout)
 	}
 
 	// Start auto-export if enabled
@@ -62,11 +98,14 @@ func NewCDRService(repo *database.Repository, config CDRConfig, logger *logrus.L
 	}
 
 	logger.WithFields(logrus.Fields{
-		"export_path":    config.ExportPath,
-		"export_format":  config.ExportFormat,
-		"auto_export":    config.AutoExport,
-		"batch_size":     config.BatchSize,
-		"pii_redact_cdr": config.PIIRedactCDR,
+		"persistence":      store != nil,
+		"node_id":          config.NodeID,
+		"write_queue_size": config.WriteQueueSize,
+		"write_workers":    config.WriteWorkers,
+		"export_path":      config.ExportPath,
+		"export_format":    config.ExportFormat,
+		"auto_export":      config.AutoExport,
+		"pii_redact_cdr":   config.PIIRedactCDR,
 	}).Info("CDR service initialized")
 
 	return service
@@ -100,45 +139,16 @@ func (c *CDRService) SetPIIDetector(detector *pii.PIIDetector, enabled bool) {
 	}
 }
 
-// StartSession initiates a new CDR for a session
-func (c *CDRService) StartSession(sessionID, callID, sourceIP, transport string) error {
-	c.mutex.Lock()
-	defer c.mutex.Unlock()
-
-	cdr := &database.CDR{
-		ID:               uuid.New().String(),
-		SessionID:        sessionID,
-		CallID:           callID,
-		StartTime:        time.Now(),
-		Transport:        transport,
-		SourceIP:         sourceIP,
-		ParticipantCount: 0,
-		StreamCount:      0,
-		Status:           "active",
-		CreatedAt:        time.Now(),
-		UpdatedAt:        time.Now(),
-	}
-
-	c.activeCDRs[sessionID] = cdr
-
-	c.logger.WithFields(logrus.Fields{
-		"session_id": sessionID,
-		"call_id":    callID,
-		"cdr_id":     cdr.ID,
-	}).Info("CDR session started")
-
-	return nil
-}
-
 // UpdateSession updates an active CDR with session information
 func (c *CDRService) UpdateSession(sessionID string, updates CDRUpdate) error {
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
 
-	cdr, exists := c.activeCDRs[sessionID]
+	call, exists := c.activeCDRs[sessionID]
 	if !exists {
 		return fmt.Errorf("CDR not found for session: %s", sessionID)
 	}
+	cdr := call.cdr
 
 	// Apply updates with PII redaction for caller/callee IDs
 	if updates.CallerID != nil {
@@ -348,57 +358,6 @@ func (c *CDRService) UpdateSession(sessionID string, updates CDRUpdate) error {
 	return nil
 }
 
-// EndSession finalizes a CDR and stores it in the database
-func (c *CDRService) EndSession(sessionID string, status string, errorMessage *string) error {
-	c.mutex.Lock()
-	defer c.mutex.Unlock()
-
-	cdr, exists := c.activeCDRs[sessionID]
-	if !exists {
-		return fmt.Errorf("CDR not found for session: %s", sessionID)
-	}
-
-	// Finalize CDR
-	now := time.Now()
-	cdr.EndTime = &now
-	duration := int64(now.Sub(cdr.StartTime).Seconds())
-	cdr.Duration = &duration
-	cdr.Status = status
-	cdr.ErrorMessage = errorMessage
-	cdr.UpdatedAt = now
-
-	// Calculate recording size if file exists
-	if cdr.RecordingPath != "" {
-		if info, err := os.Stat(cdr.RecordingPath); err == nil {
-			size := info.Size()
-			cdr.RecordingSize = &size
-		}
-	}
-
-	// Store in database (if configured)
-	if c.repo != nil {
-		if err := c.repo.CreateCDR(cdr); err != nil {
-			c.logger.WithError(err).WithField("session_id", sessionID).Error("Failed to store CDR")
-			return fmt.Errorf("failed to store CDR: %w", err)
-		}
-	} else {
-		c.logger.WithField("session_id", sessionID).Debug("Database not configured, CDR not persisted")
-	}
-
-	// Remove from active CDRs
-	delete(c.activeCDRs, sessionID)
-
-	c.logger.WithFields(logrus.Fields{
-		"session_id":     sessionID,
-		"cdr_id":         cdr.ID,
-		"duration":       duration,
-		"status":         status,
-		"recording_size": cdr.RecordingSize,
-	}).Info("CDR session ended and stored")
-
-	return nil
-}
-
 // GetActiveCDRs returns all currently active CDRs
 func (c *CDRService) GetActiveCDRs() map[string]*database.CDR {
 	c.mutex.RLock()
@@ -407,7 +366,8 @@ func (c *CDRService) GetActiveCDRs() map[string]*database.CDR {
 	// Create a copy to avoid race conditions
 	active := make(map[string]*database.CDR)
 	for k, v := range c.activeCDRs {
-		active[k] = v
+		cdrCopy := *v.cdr
+		active[k] = &cdrCopy
 	}
 
 	return active
@@ -545,9 +505,33 @@ func (c *CDRService) startAutoExport(interval time.Duration) {
 	}
 }
 
-// Close stops the auto-export goroutine and releases resources
+// Close records calls that are still active as terminated, drains the
+// async write queue (bounded by the drain timeout) and stops the
+// auto-export goroutine. Call it after the SIP server has stopped and
+// before closing the database. It is safe to call more than once.
 func (c *CDRService) Close() {
-	close(c.stopCh)
+	c.closeOnce.Do(func() {
+		c.mutex.Lock()
+		remaining := c.activeCDRs
+		c.activeCDRs = make(map[string]*activeCall)
+		c.mutex.Unlock()
+
+		if len(remaining) > 0 {
+			c.logger.WithField("calls", len(remaining)).Warn("Recording calls still active at shutdown; recording them as terminated")
+		}
+		// Not on the SIP path any more: wait for queue space rather than
+		// drop, all within one drain budget.
+		deadline := time.Now().Add(c.drainTimeout)
+		reason := "server shutdown"
+		for id, call := range remaining {
+			c.finish(id, call, "partial", "terminated", &reason, max(time.Until(deadline), time.Millisecond))
+		}
+
+		if c.writer != nil {
+			c.writer.close(max(time.Until(deadline), time.Millisecond))
+		}
+		close(c.stopCh)
+	})
 }
 
 func (c *CDRService) performAutoExport() {
