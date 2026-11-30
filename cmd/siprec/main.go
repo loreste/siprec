@@ -266,8 +266,12 @@ func main() {
 	// Graceful shutdown handling
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM, syscall.SIGINT)
+	// Closed when a shutdown signal arrives; from then on the handler below
+	// owns process exit.
+	shutdownStarted := make(chan struct{})
 	go func() {
 		sig := <-sigChan
+		close(shutdownStarted)
 		logger.WithField("signal", sig.String()).Info("Received shutdown signal, cleaning up...")
 
 		// Create a context with timeout for graceful shutdown
@@ -477,6 +481,18 @@ func main() {
 
 	// Wait for all server goroutines to complete
 	wg.Wait()
+
+	// Cancelling the root context at the start of a graceful shutdown stops
+	// the SIP server, which releases wg. Returning here would exit the process
+	// while the handler is still flushing the CDR queue, AMQP, STT and the
+	// database, so wait for it (it calls os.Exit when done), with a hard cap.
+	select {
+	case <-shutdownStarted:
+		time.Sleep(60 * time.Second)
+		logger.Error("Graceful shutdown did not finish within 60s; exiting")
+		os.Exit(1)
+	default:
+	}
 }
 
 // initialize loads configuration and initializes all components

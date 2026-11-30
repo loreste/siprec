@@ -8,6 +8,7 @@ All notable changes to IZI SIPREC will be documented in this file.
 
 - Database persistence now works: sessions, participants, per-leg streams (with WAV paths) and CDRs (with caller/callee when known) are written through a bounded async queue that never blocks SIP handling, retries transient failures, and drains on shutdown. Previously the server failed to start with `DATABASE_ENABLED=true`, and CDR inserts violated their foreign key.
 - Ended calls no longer leak their in-memory CDR when the database write fails.
+- Graceful shutdown now runs to completion: the process used to exit as soon as the SIP server stopped, skipping the CDR queue drain, database close, AMQP and STT shutdown.
 - Prepare and verify every release asset before publishing an immutable release; Helm upload failures now block publication.
 - Inject version, commit, and build time into actual runtime metadata, expose `--version` JSON, and verify portable and Docker artifacts before publication.
 - Document that portable binary archives lack Opus/G.729 decoding and include build notes in the archives.
