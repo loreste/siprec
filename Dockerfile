@@ -79,8 +79,8 @@ RUN CGO_ENABLED=1 go test -v ./... -race -coverprofile=coverage.out
 # Stage 3: Final production image
 FROM alpine:edge AS production
 
-# Install runtime dependencies
-RUN apk add --no-cache \
+# Install runtime dependencies on top of the latest security fixes
+RUN apk upgrade --no-cache && apk add --no-cache \
     ca-certificates \
     tzdata \
     curl \

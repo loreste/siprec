@@ -1,6 +1,7 @@
 package messaging
 
 import (
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
@@ -43,12 +44,11 @@ type PooledConnection struct {
 
 // PooledChannel represents a channel in the pool
 type PooledChannel struct {
-	channel     *amqp.Channel
-	inUse       bool
-	lastUsed    time.Time
-	confirmMode bool
-	parentConn  *PooledConnection
-	mutex       sync.Mutex
+	channel    *amqp.Channel
+	inUse      bool
+	lastUsed   time.Time
+	parentConn *PooledConnection
+	mutex      sync.Mutex
 }
 
 // HealthChecker monitors connection health
@@ -208,17 +208,10 @@ func (p *AMQPPool) createConnection(host string, index int) (*PooledConnection, 
 		}
 
 		pooledCh := &PooledChannel{
-			channel:     ch,
-			inUse:       false,
-			lastUsed:    time.Now(),
-			confirmMode: p.config.PublishConfirm,
-			parentConn:  pooledConn,
-		}
-
-		if p.config.PublishConfirm {
-			if err := ch.Confirm(false); err != nil {
-				p.logger.WithError(err).Warn("Failed to enable confirm mode")
-			}
+			channel:    ch,
+			inUse:      false,
+			lastUsed:   time.Now(),
+			parentConn: pooledConn,
 		}
 
 		select {
@@ -242,7 +235,7 @@ func (p *AMQPPool) createConnection(host string, index int) (*PooledConnection, 
 	return pooledConn, nil
 }
 
-// createChannel creates a new AMQP channel with QoS settings
+// createChannel creates a new AMQP channel with QoS settings and, if configured, confirm mode
 func (p *AMQPPool) createChannel(conn *amqp.Connection) (*amqp.Channel, error) {
 	ch, err := conn.Channel()
 	if err != nil {
@@ -258,6 +251,13 @@ func (p *AMQPPool) createChannel(conn *amqp.Connection) (*amqp.Channel, error) {
 	if err != nil {
 		ch.Close()
 		return nil, fmt.Errorf("failed to set QoS: %w", err)
+	}
+
+	if p.config.PublishConfirm {
+		if err := ch.Confirm(false); err != nil {
+			_ = ch.Close()
+			return nil, fmt.Errorf("failed to enable confirm mode: %w", err)
+		}
 	}
 
 	return ch, nil
@@ -311,18 +311,10 @@ func (p *AMQPPool) GetChannel() (*PooledChannel, error) {
 		}
 
 		pooledCh := &PooledChannel{
-			channel:     newCh,
-			inUse:       true,
-			lastUsed:    time.Now(),
-			confirmMode: p.config.PublishConfirm,
-			parentConn:  conn,
-		}
-
-		if p.config.PublishConfirm {
-			if err := newCh.Confirm(false); err != nil {
-				newCh.Close()
-				return nil, fmt.Errorf("failed to enable confirm mode: %w", err)
-			}
+			channel:    newCh,
+			inUse:      true,
+			lastUsed:   time.Now(),
+			parentConn: conn,
 		}
 
 		atomic.AddInt64(&p.metrics.TotalChannels, 1)
@@ -344,6 +336,11 @@ func (p *AMQPPool) ReturnChannel(ch *PooledChannel) {
 	ch.mutex.Unlock()
 
 	atomic.AddInt64(&p.metrics.ActiveChannels, -1)
+
+	// The broker closes channels on errors; drop them so they aren't reused
+	if ch.channel.IsClosed() {
+		return
+	}
 
 	// Return channel to its parent connection
 	if ch.parentConn != nil {
@@ -439,7 +436,7 @@ func (p *AMQPPool) PublishWithConfirm(exchange, routingKey string, message []byt
 	defer p.ReturnChannel(ch)
 
 	// Publish message
-	err = ch.channel.Publish(
+	confirmation, err := ch.channel.PublishWithDeferredConfirm(
 		exchange,   // exchange
 		routingKey, // routing key
 		false,      // mandatory
@@ -459,17 +456,19 @@ func (p *AMQPPool) PublishWithConfirm(exchange, routingKey string, message []byt
 		return fmt.Errorf("failed to publish message: %w", err)
 	}
 
-	// Wait for confirmation if enabled
-	if ch.confirmMode {
-		select {
-		case confirm := <-ch.channel.NotifyPublish(make(chan amqp.Confirmation, 1)):
-			if !confirm.Ack {
-				atomic.AddInt64(&p.metrics.FailedPublishes, 1)
-				return fmt.Errorf("message not acknowledged by broker")
-			}
-		case <-time.After(p.config.PublishTimeout):
+	// confirmation is nil unless the channel is in confirm mode
+	if confirmation != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), p.config.PublishTimeout)
+		defer cancel()
+
+		acked, err := confirmation.WaitContext(ctx)
+		if err != nil {
 			atomic.AddInt64(&p.metrics.FailedPublishes, 1)
-			return fmt.Errorf("publish confirmation timeout")
+			return fmt.Errorf("publish confirmation timeout: %w", err)
+		}
+		if !acked {
+			atomic.AddInt64(&p.metrics.FailedPublishes, 1)
+			return fmt.Errorf("message not acknowledged by broker")
 		}
 	}
 

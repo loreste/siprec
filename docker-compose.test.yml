@@ -9,6 +9,8 @@ services:
 
   rabbitmq:
     image: rabbitmq:3.13-management-alpine
+    ports:
+      - "127.0.0.1:5672:5672"
     healthcheck:
       test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
       interval: 5s
