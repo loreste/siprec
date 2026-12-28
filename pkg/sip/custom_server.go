@@ -196,6 +196,8 @@ type SIPMessage struct {
 
 // CallState tracks the state of SIP calls
 type CallState struct {
+	activeListKey string // key of this call in handler.ActiveCalls
+
 	CallID            string
 	State             string // "initial", "trying", "ringing", "connected", "terminated"
 	LocalTag          string
@@ -3858,7 +3860,7 @@ func (s *CustomSIPServer) doFinalizeCall(callID string, callState *CallState, re
 	}()
 
 	// Remove from handler.ActiveCalls for pause/resume API support
-	s.removeCallFromActiveList(callID)
+	s.removeCallFromActiveList(callID, callState)
 
 	if s.handler != nil {
 		s.handler.ClearSTTRouting(callID)
@@ -7423,6 +7425,7 @@ func (s *CustomSIPServer) syncCallToActiveList(callID string, callState *CallSta
 		sessionID = callState.RecordingSession.ID
 	}
 
+	callState.activeListKey = sessionID
 	s.handler.ActiveCalls.Store(sessionID, callData)
 	s.logger.WithFields(logrus.Fields{
 		"call_id":    callID,
@@ -7431,13 +7434,13 @@ func (s *CustomSIPServer) syncCallToActiveList(callID string, callState *CallSta
 }
 
 // removeCallFromActiveList removes a call from handler.ActiveCalls
-func (s *CustomSIPServer) removeCallFromActiveList(callID string) {
+func (s *CustomSIPServer) removeCallFromActiveList(callID string, callState *CallState) {
 	if s.handler == nil || s.handler.ActiveCalls == nil {
 		return
 	}
 
-	// Try to remove by call ID
-	s.handler.ActiveCalls.Delete(callID)
+	// The recording session may have changed since the call was added, so use the stored key
+	s.handler.ActiveCalls.Delete(callState.activeListKey)
 
 	s.logger.WithField("call_id", callID).Debug("Removed call from ActiveCalls")
 }
