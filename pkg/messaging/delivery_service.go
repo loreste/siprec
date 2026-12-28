@@ -13,6 +13,10 @@ import (
 	"github.com/sirupsen/logrus"
 )
 
+// maxDecompressedSize bounds gzip expansion of stored messages. compressContent
+// leaves larger messages uncompressed, so legitimate content never hits it.
+const maxDecompressedSize = 16 * 1024 * 1024
+
 // GuaranteedDeliveryService provides guaranteed message delivery with retry mechanisms
 type GuaranteedDeliveryService struct {
 	logger       *logrus.Logger
@@ -602,8 +606,8 @@ func (d *GuaranteedDeliveryService) isDuplicate(msg *PendingMessage) bool {
 
 // compressContent compresses message content using gzip
 func (d *GuaranteedDeliveryService) compressContent(content string) (string, error) {
-	// For small messages, compression overhead isn't worth it
-	if len(content) < 1024 {
+	// Small messages aren't worth compressing; oversized ones would be rejected on decompression
+	if len(content) < 1024 || len(content) > maxDecompressedSize {
 		return content, nil
 	}
 
@@ -636,9 +640,12 @@ func (d *GuaranteedDeliveryService) decompressContent(content string) (string, e
 	}
 	defer gz.Close()
 
-	decompressed, err := io.ReadAll(gz)
+	decompressed, err := io.ReadAll(io.LimitReader(gz, maxDecompressedSize+1))
 	if err != nil {
 		return "", err
+	}
+	if len(decompressed) > maxDecompressedSize {
+		return "", fmt.Errorf("decompressed message exceeds %d bytes", maxDecompressedSize)
 	}
 
 	return string(decompressed), nil

@@ -11,10 +11,8 @@ import (
 
 	"cloud.google.com/go/storage"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob"
-	"github.com/aws/aws-sdk-go/aws"
-	"github.com/aws/aws-sdk-go/aws/credentials"
-	"github.com/aws/aws-sdk-go/aws/session"
-	"github.com/aws/aws-sdk-go/service/s3"
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/sirupsen/logrus"
 	"google.golang.org/api/option"
 )
@@ -358,27 +356,24 @@ func (l *LocalStorage) GetLocation() string {
 // AWS S3 Storage Implementation
 
 type S3Storage struct {
-	client *s3.S3
+	client *s3.Client
 	bucket string
 	prefix string
 	logger *logrus.Logger
 }
 
 func NewS3Storage(config S3Config, logger *logrus.Logger) (*S3Storage, error) {
-	sess, err := session.NewSession(&aws.Config{
-		Region: aws.String(config.Region),
-		Credentials: credentials.NewStaticCredentials(
-			config.AccessKey,
-			config.SecretKey,
-			"",
-		),
-	})
+	awsCfg, err := AWSConfig{
+		Region:          config.Region,
+		AccessKeyID:     config.AccessKey,
+		SecretAccessKey: config.SecretKey,
+	}.load(context.Background())
 	if err != nil {
-		return nil, fmt.Errorf("failed to create AWS session: %w", err)
+		return nil, err
 	}
 
 	return &S3Storage{
-		client: s3.New(sess),
+		client: s3.NewFromConfig(awsCfg),
 		bucket: config.Bucket,
 		prefix: config.Prefix,
 		logger: logger,
@@ -399,13 +394,13 @@ func (s *S3Storage) Upload(localPath, backupID string) ([]string, error) {
 		key = fileName
 	}
 
-	_, err = s.client.PutObject(&s3.PutObjectInput{
+	_, err = s.client.PutObject(context.Background(), &s3.PutObjectInput{
 		Bucket: aws.String(s.bucket),
 		Key:    aws.String(key),
 		Body:   file,
-		Metadata: map[string]*string{
-			"backup_id": aws.String(backupID),
-			"uploaded":  aws.String(time.Now().Format(time.RFC3339)),
+		Metadata: map[string]string{
+			"backup_id": backupID,
+			"uploaded":  time.Now().Format(time.RFC3339),
 		},
 	})
 	if err != nil {
@@ -425,7 +420,7 @@ func (s *S3Storage) Download(remotePath, localPath string) error {
 
 	bucket, key := parts[0], parts[1]
 
-	result, err := s.client.GetObject(&s3.GetObjectInput{
+	result, err := s.client.GetObject(context.Background(), &s3.GetObjectInput{
 		Bucket: aws.String(bucket),
 		Key:    aws.String(key),
 	})
@@ -452,33 +447,33 @@ func (s *S3Storage) Download(remotePath, localPath string) error {
 func (s *S3Storage) List() ([]StoredBackup, error) {
 	var backups []StoredBackup
 
-	err := s.client.ListObjectsV2Pages(&s3.ListObjectsV2Input{
+	pages := s3.NewListObjectsV2Paginator(s.client, &s3.ListObjectsV2Input{
 		Bucket: aws.String(s.bucket),
 		Prefix: aws.String(s.prefix),
-	}, func(page *s3.ListObjectsV2Output, lastPage bool) bool {
+	})
+	for pages.HasMorePages() {
+		page, err := pages.NextPage(context.Background())
+		if err != nil {
+			return nil, fmt.Errorf("failed to list S3 objects: %w", err)
+		}
 		for _, obj := range page.Contents {
 			backup := StoredBackup{
-				Path:        fmt.Sprintf("s3://%s/%s", s.bucket, *obj.Key),
-				Size:        *obj.Size,
-				CreatedAt:   *obj.LastModified,
+				Path:        fmt.Sprintf("s3://%s/%s", s.bucket, aws.ToString(obj.Key)),
+				Size:        aws.ToInt64(obj.Size),
+				CreatedAt:   aws.ToTime(obj.LastModified),
 				StorageType: "s3",
 			}
 
 			// Try to get backup ID from metadata
-			if headResult, err := s.client.HeadObject(&s3.HeadObjectInput{
+			if headResult, err := s.client.HeadObject(context.Background(), &s3.HeadObjectInput{
 				Bucket: aws.String(s.bucket),
 				Key:    obj.Key,
-			}); err == nil && headResult.Metadata["backup_id"] != nil {
-				backup.ID = *headResult.Metadata["backup_id"]
+			}); err == nil {
+				backup.ID = headResult.Metadata["backup_id"]
 			}
 
 			backups = append(backups, backup)
 		}
-		return true
-	})
-
-	if err != nil {
-		return nil, fmt.Errorf("failed to list S3 objects: %w", err)
 	}
 
 	return backups, nil
@@ -493,7 +488,7 @@ func (s *S3Storage) Delete(remotePath string) error {
 
 	bucket, key := parts[0], parts[1]
 
-	_, err := s.client.DeleteObject(&s3.DeleteObjectInput{
+	_, err := s.client.DeleteObject(context.Background(), &s3.DeleteObjectInput{
 		Bucket: aws.String(bucket),
 		Key:    aws.String(key),
 	})

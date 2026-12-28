@@ -169,7 +169,7 @@ func (h *TranscriptionHub) BroadcastTranscription(message interface{}) {
 		} else {
 			// Use reflection to extract fields
 			val := reflect.ValueOf(message)
-			if val.Kind() == reflect.Ptr {
+			if val.Kind() == reflect.Pointer {
 				val = val.Elem()
 			}
 

@@ -62,7 +62,7 @@ func redactConfigSecrets(cfg *config.Config) *config.Config {
 // has been replaced. The original value is never mutated.
 func redactedCopy(v reflect.Value, secret bool) reflect.Value {
 	switch v.Kind() {
-	case reflect.Ptr:
+	case reflect.Pointer:
 		if v.IsNil() {
 			return v
 		}
