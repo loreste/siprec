@@ -234,7 +234,7 @@ func (d *GuaranteedDeliveryService) SendMessage(callUUID, content string, metada
 		compressedContent, err := d.compressContent(content)
 		if err != nil {
 			d.logger.WithError(err).Warn("Failed to compress message content")
-		} else {
+		} else if compressedContent != content {
 			msg.Content = compressedContent
 			msg.CompressedSize = len(compressedContent)
 		}

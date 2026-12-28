@@ -3,9 +3,12 @@ package messaging
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"encoding/base64"
 	"strings"
 	"testing"
+
+	"github.com/sirupsen/logrus"
 )
 
 func TestContentCompressionLimits(t *testing.T) {
@@ -36,5 +39,24 @@ func TestContentCompressionLimits(t *testing.T) {
 	}
 	if _, err := d.decompressContent(base64.StdEncoding.EncodeToString(buf.Bytes())); err == nil {
 		t.Fatal("expected oversized decompressed content to be rejected")
+	}
+}
+
+func TestSendMessageMarksOnlyCompressedContent(t *testing.T) {
+	d := &GuaranteedDeliveryService{
+		logger:       logrus.New(),
+		config:       DeliveryConfig{CompressionEnabled: true},
+		pendingQueue: make(chan *PendingMessage, 1),
+		metrics:      &DeliveryMetrics{},
+		ctx:          context.Background(),
+	}
+
+	for size, compressed := range map[int]bool{10: false, 4096: true, maxDecompressedSize + 1: false} {
+		if err := d.SendMessage("call", strings.Repeat("a", size), nil, PriorityNormal); err != nil {
+			t.Fatal(err)
+		}
+		if msg := <-d.pendingQueue; (msg.CompressedSize > 0) != compressed {
+			t.Errorf("size %d: CompressedSize = %d, want compressed = %v", size, msg.CompressedSize, compressed)
+		}
 	}
 }
