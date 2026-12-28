@@ -73,6 +73,8 @@ jobs:
         docker compose -f docker-compose.test.yml ps
 
     - name: Run integration tests
+      env:
+        AMQP_TEST_HOST: localhost:5672
       run: go test -v -tags=integration ./test/integration/...
 
     - name: Stop services
