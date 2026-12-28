@@ -5,7 +5,7 @@ import (
 	"testing"
 
 	"github.com/pion/sdp/v3"
-	"github.com/pion/srtp/v2"
+	"github.com/pion/srtp/v3"
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
 )

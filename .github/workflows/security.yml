@@ -19,12 +19,12 @@ jobs:
 
     steps:
     - name: Checkout code
-      uses: actions/checkout@v4
+      uses: actions/checkout@v7
 
     - name: Setup Go
-      uses: actions/setup-go@v5
+      uses: actions/setup-go@v7
       with:
-        go-version: '1.26.x'
+        go-version-file: go.mod
         cache: true
 
     - name: Install native codec dependencies
@@ -37,17 +37,18 @@ jobs:
 
     - name: Run govulncheck
       run: |
-        # Run govulncheck and filter out known unfixed upstream advisories.
-        # GO-2026-4479 (pion/dtls) has no fix available yet.
-        # Stdlib vulns require Go runtime upgrade, not code changes.
-        govulncheck ./... 2>&1 | tee govulncheck.out || true
-        # Fail only on non-stdlib, non-suppressed vulnerabilities
-        if grep -q "^Vulnerability" govulncheck.out; then
-          # Check for module (non-stdlib) vulns that aren't the known dtls issue
-          if grep -A2 "^Vulnerability" govulncheck.out | grep "Module:" | grep -v "Standard library" | grep -v "GO-2026-4479"; then
-            echo "::error::Unfixed module vulnerability detected"
-            exit 1
-          fi
+        # Exit code 3 means vulnerabilities were found; anything else non-zero is a scan failure.
+        rc=0
+        govulncheck ./... > govulncheck.out 2>&1 || rc=$?
+        cat govulncheck.out
+        if [ "$rc" -ne 0 ] && [ "$rc" -ne 3 ]; then
+          exit "$rc"
+        fi
+        # Stdlib vulns require a Go runtime upgrade, not code changes, so only
+        # reachable vulnerabilities in modules fail the build.
+        if grep -qE '^[[:space:]]*Module:' govulncheck.out; then
+          echo "::error::Reachable module vulnerability detected"
+          exit 1
         fi
 
   codeql:
@@ -56,10 +57,10 @@ jobs:
 
     steps:
     - name: Checkout code
-      uses: actions/checkout@v4
+      uses: actions/checkout@v7
 
     - name: Initialize CodeQL
-      uses: github/codeql-action/init@v3
+      uses: github/codeql-action/init@v4
       with:
         languages: go
 
@@ -69,10 +70,10 @@ jobs:
         sudo apt-get install -y libopus-dev pkg-config
 
     - name: Autobuild
-      uses: github/codeql-action/autobuild@v3
+      uses: github/codeql-action/autobuild@v4
 
     - name: Perform CodeQL Analysis
-      uses: github/codeql-action/analyze@v3
+      uses: github/codeql-action/analyze@v4
       with:
         category: "/language:go"
 
@@ -83,10 +84,10 @@ jobs:
 
     steps:
     - name: Checkout code
-      uses: actions/checkout@v4
+      uses: actions/checkout@v7
 
     - name: Dependency Review
-      uses: actions/dependency-review-action@v4
+      uses: actions/dependency-review-action@v5.0.1
       with:
         fail-on-severity: high
 
@@ -96,12 +97,12 @@ jobs:
 
     steps:
     - name: Checkout code
-      uses: actions/checkout@v4
+      uses: actions/checkout@v7
       with:
         fetch-depth: 0
 
     - name: TruffleHog Scan
-      uses: trufflesecurity/trufflehog@main
+      uses: trufflesecurity/trufflehog@3dc82c45120c916f3c5bbc5d56f4a75bbb70cb47 # v3.101.0
       with:
         extra_args: --only-verified
 
@@ -111,12 +112,12 @@ jobs:
 
     steps:
     - name: Checkout code
-      uses: actions/checkout@v4
+      uses: actions/checkout@v7
 
     - name: Setup Go
-      uses: actions/setup-go@v5
+      uses: actions/setup-go@v7
       with:
-        go-version: '1.26.x'
+        go-version-file: go.mod
         cache: true
 
     - name: Install native codec dependencies
@@ -153,7 +154,7 @@ jobs:
 
     - name: Upload SARIF file
       if: always()
-      uses: github/codeql-action/upload-sarif@v3
+      uses: github/codeql-action/upload-sarif@v4
       with:
         sarif_file: gosec-results.sarif
       continue-on-error: true

@@ -100,9 +100,8 @@ func main() {
 
 	// Start TCP listener
 	go func() {
-		if err := sipServer.ListenAndServeTCP(ctx, "0.0.0.0:5060"); err != nil {
-			logger.WithError(err).Error("TCP server failed")
-		}
+		err := sipServer.ListenAndServeTCP(ctx, "0.0.0.0:5060")
+		logger.WithError(err).Error("TCP server stopped")
 	}()
 
 	// Example of updating external IP at runtime (useful for dynamic IP scenarios)

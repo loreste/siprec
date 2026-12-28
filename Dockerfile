@@ -1,6 +1,6 @@
 # Multi-stage Docker build for SIPREC server
 # Stage 1: Build environment with all dependencies
-FROM golang:1.26-alpine AS builder
+FROM golang:1.27-alpine AS builder
 
 # Install build dependencies
 RUN apk add --no-cache \
@@ -143,7 +143,7 @@ RUN apk add --no-cache \
 
 # Install Go tools for development
 RUN go install golang.org/x/tools/cmd/goimports@latest && \
-    go install github.com/golangci/golangci-lint/cmd/golangci-lint@latest && \
+    go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@latest && \
     go install github.com/swaggo/swag/cmd/swag@latest
 
 # Set working directory

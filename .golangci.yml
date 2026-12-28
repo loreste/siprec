@@ -1,3 +1,5 @@
+version: "2"
+
 run:
   timeout: 5m
   tests: false  # Skip test files entirely
@@ -12,29 +14,20 @@ linters:
     - errcheck
     # Disable unused - many fields reserved for future implementation
     - unused
-    # Disable gosimple - stylistic suggestions only
-    - gosimple
-
-linters-settings:
-  staticcheck:
-    checks:
-      - all
-      - "-SA9003"  # Disable empty branch check
-      - "-SA1012"  # Disable nil context check (common in tests)
-      - "-SA6002"  # Disable pointer-like argument check
-      - "-SA6005"  # Disable EqualFold suggestion
-
-issues:
-  exclude-rules:
-    # Exclude stub implementations
-    - path: stub\.go
-      linters:
-        - staticcheck
-    - path: mysql_stub\.go
-      linters:
-        - staticcheck
-    # aws-sdk-go v1 deprecation in backup package (migrate to v2 separately)
-    - path: pkg/backup/
-      text: "SA1019.*aws-sdk-go"
-      linters:
-        - staticcheck
+  settings:
+    staticcheck:
+      checks:
+        - all
+        - "-SA9003"  # Disable empty branch check
+        - "-SA1012"  # Disable nil context check (common in tests)
+        - "-SA6002"  # Disable pointer-like argument check
+        - "-SA6005"  # Disable EqualFold suggestion
+        - "-S1*"     # Disable gosimple - stylistic suggestions only
+        - "-ST1*"    # Disable stylecheck - style only
+        - "-QF1*"    # Disable quickfix - refactoring suggestions only
+  exclusions:
+    rules:
+      # Exclude stub implementations
+      - path: stub\.go
+        linters:
+          - staticcheck
