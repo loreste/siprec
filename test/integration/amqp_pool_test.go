@@ -75,4 +75,13 @@ func TestAMQPPublishWithConfirm(t *testing.T) {
 	queue, err = ch.QueueDeclarePassive(queue.Name, false, true, true, false, nil)
 	require.NoError(t, err)
 	require.Equal(t, workers*perWorker, queue.Messages)
+
+	// The broker closes a channel that publishes to a missing exchange. Closed
+	// channels must not be reused.
+	for i := 0; i < 5; i++ {
+		require.Error(t, pool.PublishWithConfirm("missing-exchange", "", []byte(`{}`), nil))
+	}
+	for i := 0; i < 10; i++ {
+		require.NoError(t, pool.PublishWithConfirm("", queue.Name, []byte(`{}`), nil))
+	}
 }

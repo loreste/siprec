@@ -255,7 +255,7 @@ func (p *AMQPPool) createChannel(conn *amqp.Connection) (*amqp.Channel, error) {
 
 	if p.config.PublishConfirm {
 		if err := ch.Confirm(false); err != nil {
-			ch.Close()
+			_ = ch.Close()
 			return nil, fmt.Errorf("failed to enable confirm mode: %w", err)
 		}
 	}
@@ -336,6 +336,11 @@ func (p *AMQPPool) ReturnChannel(ch *PooledChannel) {
 	ch.mutex.Unlock()
 
 	atomic.AddInt64(&p.metrics.ActiveChannels, -1)
+
+	// The broker closes channels on errors; drop them so they aren't reused
+	if ch.channel.IsClosed() {
+		return
+	}
 
 	// Return channel to its parent connection
 	if ch.parentConn != nil {
