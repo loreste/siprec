@@ -488,6 +488,7 @@ func (r *Repository) SearchSessions(filters SessionFilters) ([]*Session, int, er
 		return nil, 0, fmt.Errorf("count sessions: %w", err)
 	}
 
+	// #nosec G202 -- the WHERE clause contains only static fragments and $n placeholders.
 	query := `SELECT ` + sessionColumns + ` FROM sessions` + where + ` ORDER BY start_time DESC`
 	if filters.Limit > 0 {
 		args = append(args, filters.Limit)

@@ -118,7 +118,7 @@ func LoadConfig() (Config, error) {
 		if cfg.Password != "" {
 			env.errs = append(env.errs, errors.New("set only one of DB_PASSWORD and DB_PASSWORD_FILE"))
 		} else {
-			// #nosec G304 -- the path comes from the operator's configuration.
+			// #nosec G304 G703 -- the path comes from the operator's configuration.
 			data, err := os.ReadFile(path)
 			if err != nil {
 				env.errs = append(env.errs, fmt.Errorf("DB_PASSWORD_FILE: %w", err))
