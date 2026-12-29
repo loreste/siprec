@@ -172,11 +172,7 @@ func (p *DeepgramProvider) StreamToText(ctx context.Context, audioStream io.Read
 	query.Add("model", p.config.Model)
 
 	// Add encoding and sample rate parameters
-	encoding := p.config.Encoding
-	if encoding == "" {
-		encoding = "mulaw" // Default for PCMU
-	}
-	query.Add("encoding", encoding)
+	query.Add("encoding", p.encoding())
 
 	sampleRate := p.config.SampleRate
 	if sampleRate == 0 {
@@ -546,12 +542,18 @@ func (p *DeepgramProvider) GetLanguagePersistenceService() *LanguagePersistenceS
 	return p.persistenceService
 }
 
+// encoding returns the configured encoding, defaulting to the decoded PCM that
+// calls are streamed as.
+func (p *DeepgramProvider) encoding() string {
+	if p.config.Encoding == "" {
+		return "linear16"
+	}
+	return p.config.Encoding
+}
+
 // getContentType returns the appropriate Content-Type header based on encoding
 func (p *DeepgramProvider) getContentType() string {
-	encoding := p.config.Encoding
-	if encoding == "" {
-		encoding = "mulaw"
-	}
+	encoding := p.encoding()
 	sampleRate := p.config.SampleRate
 	if sampleRate == 0 {
 		sampleRate = 8000

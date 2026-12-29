@@ -185,6 +185,26 @@ func (w *encryptedRecordingWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+// sttDrainTimeout is how long speech-to-text may run after a call ends to
+// collect its final results.
+const sttDrainTimeout = 10 * time.Second
+
+// contextWithGrace returns a context that is cancelled grace after ctx is.
+func contextWithGrace(ctx context.Context, grace time.Duration) (context.Context, context.CancelFunc) {
+	graceCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	stop := context.AfterFunc(ctx, func() {
+		select {
+		case <-time.After(grace):
+			cancel()
+		case <-graceCtx.Done():
+		}
+	})
+	return graceCtx, func() {
+		stop()
+		cancel()
+	}
+}
+
 // StartRTPForwarding starts forwarding RTP packets for a call
 
 func StartRTPForwarding(ctx context.Context, forwarder *RTPForwarder, callUUID string, config *Config, sttProvider func(context.Context, string, io.Reader, string) error) {
@@ -505,7 +525,9 @@ func StartRTPForwarding(ctx context.Context, forwarder *RTPForwarder, callUUID s
 			rtpSpan.AddEvent("stt.dispatch", trace.WithAttributes(attribute.String("stt.vendor", config.DefaultVendor)))
 
 			go func(reader io.ReadCloser, paused *PausableReader) {
-				if err := sttProvider(ctx, "", paused, callUUID); err != nil {
+				sttCtx, cancel := contextWithGrace(ctx, sttDrainTimeout)
+				defer cancel()
+				if err := sttProvider(sttCtx, "", paused, callUUID); err != nil {
 					forwarder.Logger.WithError(err).WithField("call_uuid", callUUID).Warn("STT provider exited early; transcription will be disabled")
 					// #nosec G104 -- best-effort cleanup, error logged if provider failed
 					_ = reader.Close()

@@ -15,3 +15,11 @@ func TestDeepgramUseWebSocket(t *testing.T) {
 		require.Equal(t, want, cfg.UseWebSocket, "DEEPGRAM_USE_WEBSOCKET=%q", value)
 	}
 }
+
+// Calls are decoded to PCM before they reach the provider.
+func TestDeepgramDefaultEncodingMatchesDecodedAudio(t *testing.T) {
+	t.Setenv("DEEPGRAM_ENCODING", "")
+	var cfg DeepgramSTTConfig
+	require.NoError(t, loadDeepgramSTTConfig(logrus.New(), &cfg))
+	require.Equal(t, "linear16", cfg.Encoding)
+}
