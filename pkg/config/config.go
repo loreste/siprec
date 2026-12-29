@@ -2990,6 +2990,7 @@ func loadDeepgramSTTConfig(logger *logrus.Logger, config *DeepgramSTTConfig) err
 	config.Numerals = getEnvBool("DEEPGRAM_NUMERALS", true)
 	config.SmartFormat = getEnvBool("DEEPGRAM_SMART_FORMAT", true)
 	config.ProfanityFilter = getEnvBool("DEEPGRAM_PROFANITY_FILTER", false)
+	config.UseWebSocket = getEnvBool("DEEPGRAM_USE_WEBSOCKET", true)
 
 	// Parse redact list
 	redactStr := getEnv("DEEPGRAM_REDACT", "")
