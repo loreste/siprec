@@ -108,6 +108,7 @@ func TestManagerLeaderElection_NoGoroutineLeak(t *testing.T) {
 	// Stop all
 	for _, m := range managers {
 		m.Stop()
+		require.NoError(t, m.redis.Close())
 	}
 
 	assertNoGoroutineLeak(t, baseline, 3, "Manager 5-node leader election")

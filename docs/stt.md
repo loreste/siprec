@@ -74,15 +74,15 @@ DEEPGRAM_LANGUAGE=en-US
 
 #### Audio Encoding Configuration
 
-The SIPREC server decodes RTP audio (typically G.711 µ-law) to linear PCM before sending to Deepgram. Configure the encoding to match:
+The SIPREC server decodes RTP audio (typically G.711 µ-law) to linear PCM before sending to Deepgram, so the encoding must stay `linear16`:
 
 | Variable | Description | Default |
 |----------|-------------|---------|
-| `DEEPGRAM_ENCODING` | Audio encoding format | `mulaw` |
+| `DEEPGRAM_ENCODING` | Audio encoding format | `linear16` |
 | `DEEPGRAM_SAMPLE_RATE` | Sample rate in Hz | `8000` |
 | `DEEPGRAM_CHANNELS` | Number of audio channels | `1` |
 
-**Important**: For decoded PCM audio from G.711 sources, use:
+The defaults match decoded G.711 audio:
 ```bash
 DEEPGRAM_ENCODING=linear16
 DEEPGRAM_SAMPLE_RATE=8000

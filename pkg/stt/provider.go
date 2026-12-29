@@ -202,10 +202,22 @@ func (m *ProviderManager) resolveProvider(callUUID, requested string) string {
 	return m.defaultProvider
 }
 
+// vendorProviderNames maps configured vendor names to providers that register
+// under a different name.
+var vendorProviderNames = map[string]string{
+	"amazon":   "amazon-transcribe",
+	"azure":    "azure-speech",
+	"deepgram": "deepgram-enhanced",
+	"google":   "google-enhanced",
+}
+
 // GetProvider returns a provider by name
 func (m *ProviderManager) GetProvider(name string) (Provider, bool) {
 	m.providersMutex.RLock()
 	provider, exists := m.providers[name]
+	if !exists {
+		provider, exists = m.providers[vendorProviderNames[name]]
+	}
 	m.providersMutex.RUnlock()
 	return provider, exists
 }

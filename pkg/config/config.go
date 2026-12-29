@@ -416,7 +416,7 @@ type DeepgramSTTConfig struct {
 	Language string `json:"language" env:"DEEPGRAM_LANGUAGE" default:"en-US"`
 
 	// Audio encoding (mulaw, alaw, linear16, etc.)
-	Encoding string `json:"encoding" env:"DEEPGRAM_ENCODING" default:"mulaw"`
+	Encoding string `json:"encoding" env:"DEEPGRAM_ENCODING" default:"linear16"`
 
 	// Audio sample rate
 	SampleRate int `json:"sample_rate" env:"DEEPGRAM_SAMPLE_RATE" default:"8000"`
@@ -2980,7 +2980,7 @@ func loadDeepgramSTTConfig(logger *logrus.Logger, config *DeepgramSTTConfig) err
 	config.APIURL = getEnv("DEEPGRAM_API_URL", "https://api.deepgram.com")
 	config.Model = getEnv("DEEPGRAM_MODEL", "nova-2")
 	config.Language = getEnv("DEEPGRAM_LANGUAGE", "en-US")
-	config.Encoding = getEnv("DEEPGRAM_ENCODING", "mulaw")
+	config.Encoding = getEnv("DEEPGRAM_ENCODING", "linear16")
 	config.SampleRate = getEnvInt("DEEPGRAM_SAMPLE_RATE", 8000)
 	config.Channels = getEnvInt("DEEPGRAM_CHANNELS", 1)
 	config.Tier = getEnv("DEEPGRAM_TIER", "nova")
