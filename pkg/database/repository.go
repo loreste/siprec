@@ -2,6 +2,7 @@ package database
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -34,6 +35,11 @@ func NewRepository(db *DB, logger *logrus.Logger) *Repository {
 // ErrNotFound is returned (wrapped) when a requested row does not exist.
 var ErrNotFound = errors.New("not found")
 
+// ErrCallErased is returned (wrapped) by StartCall and FinishCall when the
+// call was erased (DeleteCallData) before the write reached the database.
+// Nothing is written.
+var ErrCallErased = errors.New("call data was erased")
+
 type execer interface {
 	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
 }
@@ -43,9 +49,23 @@ type execer interface {
 // ---------------------------------------------------------------------------
 
 // StartCall inserts the session row and its initial participants in one
-// transaction.
+// transaction. It returns ErrCallErased if the call was erased meanwhile.
 func (r *Repository) StartCall(ctx context.Context, session *Session, participants []*Participant) error {
 	return r.inTx(ctx, func(tx *sql.Tx) error {
+		// The shared lock makes this wait for a concurrent erase of the same
+		// call (and vice versa), so either the erase sees this session or
+		// this transaction sees the erase marker.
+		if _, err := tx.ExecContext(ctx,
+			`SELECT pg_advisory_xact_lock_shared(hashtextextended($1, 0))`, r.eraseLockKey(session.CallID)); err != nil {
+			return fmt.Errorf("lock call: %w", err)
+		}
+		erased, err := callErased(ctx, tx, session.CallID, session.StartTime)
+		if err != nil {
+			return err
+		}
+		if erased {
+			return fmt.Errorf("start call: %w", ErrCallErased)
+		}
 		if err := insertSession(ctx, tx, session); err != nil {
 			return err
 		}
@@ -79,17 +99,29 @@ func (r *Repository) UpdateCall(ctx context.Context, sessionID string, participa
 }
 
 // FinishCall records the end of a call in one transaction: the per-leg
-// streams, the final session state, and the CDR.
+// streams, the final session state, and the CDR. It returns ErrCallErased if
+// the session row is gone because the call was erased.
 func (r *Repository) FinishCall(ctx context.Context, session *Session, streams []*Stream, cdr *CDR) error {
 	return r.inTx(ctx, func(tx *sql.Tx) error {
+		// The session row goes first: its row lock serialises this
+		// transaction with a concurrent erase of the call.
+		if err := updateSession(ctx, tx, session); err != nil {
+			if cdr != nil && errors.Is(err, ErrNotFound) {
+				erased, lookupErr := callErased(ctx, tx, cdr.CallID, cdr.StartTime)
+				if lookupErr != nil {
+					return lookupErr
+				}
+				if erased {
+					return fmt.Errorf("finish call: %w", ErrCallErased)
+				}
+			}
+			return err
+		}
 		for _, s := range streams {
 			s.SessionID = session.ID
 			if err := insertStream(ctx, tx, s); err != nil {
 				return err
 			}
-		}
-		if err := updateSession(ctx, tx, session); err != nil {
-			return err
 		}
 		if cdr != nil {
 			cdr.SessionID = session.ID
@@ -140,7 +172,8 @@ func (r *Repository) CreateSession(ctx context.Context, session *Session) error 
 	return insertSession(ctx, r.db.db, session)
 }
 
-// UpdateSession updates the mutable fields of a session row.
+// UpdateSession updates the mutable fields of a session row. It returns
+// ErrNotFound if the row does not exist.
 func (r *Repository) UpdateSession(ctx context.Context, session *Session) error {
 	return updateSession(ctx, r.db.db, session)
 }
@@ -193,7 +226,7 @@ func insertSession(ctx context.Context, ex execer, s *Session) error {
 
 func updateSession(ctx context.Context, ex execer, s *Session) error {
 	s.UpdatedAt = time.Now().UTC()
-	_, err := ex.ExecContext(ctx, `
+	res, err := ex.ExecContext(ctx, `
 		UPDATE sessions SET
 			status = $1, end_time = $2, duration = $3, recording_path = $4,
 			participants = $5, updated_at = $6
@@ -203,6 +236,11 @@ func updateSession(ctx context.Context, ex execer, s *Session) error {
 	)
 	if err != nil {
 		return fmt.Errorf("update session: %w", err)
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return fmt.Errorf("update session: %w", err)
+	} else if n == 0 {
+		return fmt.Errorf("update session %s: %w", s.ID, ErrNotFound)
 	}
 	return nil
 }
@@ -644,15 +682,42 @@ func (r *Repository) GetCDRByCallID(callID string) (*CDR, error) {
 	return c, nil
 }
 
-// DeleteCallData removes everything persisted for a SIP Call-ID (GDPR erase).
+// DeleteCallData removes everything persisted for a SIP Call-ID (GDPR erase),
+// across all of its sessions, and returns the distinct recording files those
+// rows referenced. Paths and rows are handled in one transaction: on error
+// nothing is deleted, so the erase can be retried without losing a path.
+//
 // Participants, streams, transcriptions and CDRs go with their session via
 // ON DELETE CASCADE; events are deleted explicitly because their foreign key
 // only nulls the reference.
-func (r *Repository) DeleteCallData(callID string) error {
+//
+// The erase is also recorded in erased_calls, so that writes still queued or
+// being retried on any node cannot bring the call back.
+func (r *Repository) DeleteCallData(callID string) ([]string, error) {
 	ctx, cancel := r.db.queryContext()
 	defer cancel()
 
-	return r.inTx(ctx, func(tx *sql.Tx) error {
+	var paths []string
+	err := r.inTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx,
+			`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, r.eraseLockKey(callID)); err != nil {
+			return fmt.Errorf("lock call: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO erased_calls (call_id_hash, erased_at) VALUES ($1, $2)
+			ON CONFLICT (call_id_hash) DO UPDATE SET erased_at = GREATEST(erased_calls.erased_at, EXCLUDED.erased_at)`,
+			callIDHash(callID), time.Now().UTC()); err != nil {
+			return fmt.Errorf("record erase: %w", err)
+		}
+		// Wait for writes of these sessions that are already in progress, so
+		// the paths they add are included below.
+		if _, err := tx.ExecContext(ctx, `SELECT 1 FROM sessions WHERE call_id = $1 FOR UPDATE`, callID); err != nil {
+			return fmt.Errorf("lock sessions: %w", err)
+		}
+		var err error
+		if paths, err = recordingPaths(ctx, tx, callID); err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx,
 			`DELETE FROM events WHERE session_id IN (SELECT id FROM sessions WHERE call_id = $1)`, callID); err != nil {
 			return fmt.Errorf("delete events: %w", err)
@@ -665,6 +730,61 @@ func (r *Repository) DeleteCallData(callID string) error {
 		}
 		return nil
 	})
+	if err != nil {
+		return nil, err
+	}
+	return paths, nil
+}
+
+// recordingPaths returns the distinct recording files of every session of a
+// call: combined files (sessions, cdr) and per-leg files (streams).
+func recordingPaths(ctx context.Context, tx *sql.Tx, callID string) ([]string, error) {
+	rows, err := tx.QueryContext(ctx, `
+		SELECT recording_path FROM sessions WHERE call_id = $1 AND recording_path <> ''
+		UNION
+		SELECT recording_path FROM cdr WHERE call_id = $1 AND recording_path <> ''
+		UNION
+		SELECT st.recording_path FROM streams st JOIN sessions s ON s.id = st.session_id
+		WHERE s.call_id = $1 AND st.recording_path <> ''
+		ORDER BY 1`, callID)
+	if err != nil {
+		return nil, fmt.Errorf("query recording paths: %w", err)
+	}
+	defer rows.Close()
+
+	var paths []string
+	for rows.Next() {
+		var p string
+		if err := rows.Scan(&p); err != nil {
+			return nil, fmt.Errorf("scan recording path: %w", err)
+		}
+		paths = append(paths, p)
+	}
+	return paths, rows.Err()
+}
+
+// callErased reports whether the call was erased at or after start. A later
+// call that reuses the same Call-ID is not affected.
+func callErased(ctx context.Context, tx *sql.Tx, callID string, start time.Time) (bool, error) {
+	var erased bool
+	if err := tx.QueryRowContext(ctx,
+		`SELECT EXISTS (SELECT 1 FROM erased_calls WHERE call_id_hash = $1 AND erased_at >= $2)`,
+		callIDHash(callID), start).Scan(&erased); err != nil {
+		return false, fmt.Errorf("check erased calls: %w", err)
+	}
+	return erased, nil
+}
+
+// callIDHash identifies an erased call without storing its Call-ID.
+func callIDHash(callID string) []byte {
+	sum := sha256.Sum256([]byte(callID))
+	return sum[:]
+}
+
+// eraseLockKey is the advisory lock key of a call. Advisory locks are
+// database-wide, so the key includes siprec's schema.
+func (r *Repository) eraseLockKey(callID string) string {
+	return "siprec.erase." + r.db.config.Schema + "." + callID
 }
 
 // ---------------------------------------------------------------------------

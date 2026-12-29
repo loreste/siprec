@@ -3,15 +3,18 @@
 package database
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -122,7 +125,7 @@ func TestIntegrationMigrateIsIdempotentAndIsolated(t *testing.T) {
 
 	admin := adminDB(t)
 	assert.Equal(t,
-		[]string{"cdr", "events", "participants", "schema_migrations", "sessions", "streams", "transcriptions"},
+		[]string{"cdr", "erased_calls", "events", "participants", "schema_migrations", "sessions", "streams", "transcriptions"},
 		tablesIn(t, admin, cfg.Schema))
 
 	var n int
@@ -330,7 +333,9 @@ func TestIntegrationCallLifecycleAndGDPR(t *testing.T) {
 		Message: "done", Source: "test", Metadata: map[string]interface{}{"k": "v"}}))
 
 	// GDPR erase removes everything for the call.
-	require.NoError(t, repo.DeleteCallData(callID))
+	paths, err := repo.DeleteCallData(callID)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"/r/leg0.wav", "/r/leg1.wav", final.RecordingPath}, paths)
 	_, err = repo.GetSessionByCallID(callID)
 	assert.ErrorIs(t, err, ErrNotFound)
 	_, err = repo.GetCDRByCallID(callID)
@@ -383,4 +388,198 @@ func TestIntegrationConstraintViolationIsPermanent(t *testing.T) {
 	_, err = Open(ctx, bad, testLogger())
 	require.Error(t, err)
 	assert.True(t, IsTransient(err))
+}
+
+// storeCall writes a finished call with one recorded leg.
+func storeCall(t *testing.T, repo *Repository, callID, legPath, combinedPath string, start time.Time) {
+	t.Helper()
+	ctx := context.Background()
+	id := uuid.NewString()
+	require.NoError(t, repo.StartCall(ctx, &Session{ID: id, NodeID: "n", CallID: callID, SessionID: uuid.NewString(), StartTime: start}, nil))
+	require.NoError(t, repo.FinishCall(ctx,
+		&Session{ID: id, Status: "completed", RecordingPath: combinedPath},
+		[]*Stream{{StreamID: "leg0", Label: "leg0", RecordingPath: &legPath, StartTime: start}},
+		&CDR{NodeID: "n", CallID: callID, StartTime: start, Status: "completed", RecordingPath: combinedPath}))
+}
+
+func countRows(t *testing.T, db *DB, table string) int {
+	t.Helper()
+	var n int
+	require.NoError(t, db.SQL().QueryRow("SELECT count(*) FROM "+table).Scan(&n))
+	return n
+}
+
+func TestIntegrationEraseCoversEverySessionOfTheCall(t *testing.T) {
+	db := openTestDB(t, testConfig(t))
+	require.NoError(t, db.Migrate(context.Background()))
+	repo := NewRepository(db, testLogger())
+
+	now := time.Now().UTC()
+	storeCall(t, repo, "same@sbc", "/r/old-leg0.wav", "/r/old.wav", now.Add(-time.Hour))
+	storeCall(t, repo, "same@sbc", "/r/new-leg0.wav", "/r/new.wav", now.Add(-time.Minute))
+	storeCall(t, repo, "other@sbc", "/r/other-leg0.wav", "/r/other.wav", now.Add(-time.Minute))
+
+	paths, err := repo.DeleteCallData("same@sbc")
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []string{"/r/old-leg0.wav", "/r/old.wav", "/r/new-leg0.wav", "/r/new.wav"}, paths)
+	assert.Equal(t, 1, countRows(t, db, "sessions"), "the other call is untouched")
+	assert.Equal(t, 1, countRows(t, db, "streams"))
+}
+
+func TestIntegrationEraseFailureDeletesNothing(t *testing.T) {
+	db := openTestDB(t, testConfig(t))
+	require.NoError(t, db.Migrate(context.Background()))
+	repo := NewRepository(db, testLogger())
+	storeCall(t, repo, "c@sbc", "/r/leg0.wav", "/r/c.wav", time.Now().Add(-time.Minute))
+
+	// Make the lookup of the per-leg paths fail.
+	_, err := db.SQL().Exec("ALTER TABLE streams RENAME COLUMN recording_path TO hidden")
+	require.NoError(t, err)
+	_, err = repo.DeleteCallData("c@sbc")
+	require.Error(t, err)
+	for _, table := range []string{"sessions", "streams", "cdr"} {
+		assert.Equal(t, 1, countRows(t, db, table), table)
+	}
+	assert.Zero(t, countRows(t, db, "erased_calls"))
+
+	_, err = db.SQL().Exec("ALTER TABLE streams RENAME COLUMN hidden TO recording_path")
+	require.NoError(t, err)
+	paths, err := repo.DeleteCallData("c@sbc")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"/r/c.wav", "/r/leg0.wav"}, paths, "a retry still finds every path")
+}
+
+func TestIntegrationPendingWritesCannotRestoreAnErasedCall(t *testing.T) {
+	db := openTestDB(t, testConfig(t))
+	ctx := context.Background()
+	require.NoError(t, db.Migrate(ctx))
+	repo := NewRepository(db, testLogger())
+
+	start := time.Now().UTC().Add(-time.Minute)
+	pending := &Session{ID: uuid.NewString(), NodeID: "n", CallID: "c@sbc", SessionID: "r", StartTime: start}
+	finish := func(id string) error {
+		return repo.FinishCall(ctx, &Session{ID: id, Status: "completed"}, nil,
+			&CDR{NodeID: "n", CallID: "c@sbc", StartTime: start, Status: "completed"})
+	}
+
+	// A missing session row alone does not mean that the call was erased.
+	err := finish(pending.ID)
+	require.ErrorIs(t, err, ErrNotFound)
+	assert.NotErrorIs(t, err, ErrCallErased)
+	assert.False(t, IsTransient(err))
+
+	// Erased before its first write reached the database.
+	_, err = repo.DeleteCallData("c@sbc")
+	require.NoError(t, err)
+	err = repo.StartCall(ctx, pending, []*Participant{{ParticipantID: "p"}})
+	require.ErrorIs(t, err, ErrCallErased)
+	assert.False(t, IsTransient(err))
+	require.ErrorIs(t, finish(pending.ID), ErrCallErased)
+	for _, table := range []string{"sessions", "participants", "streams", "cdr"} {
+		assert.Zero(t, countRows(t, db, table), table)
+	}
+
+	// The marker does not store the Call-ID itself.
+	var readable bool
+	require.NoError(t, db.SQL().QueryRow(`SELECT encode(call_id_hash, 'escape') LIKE '%c@sbc%' FROM erased_calls`).Scan(&readable))
+	assert.False(t, readable)
+
+	// A later call that reuses the Call-ID is stored normally.
+	storeCall(t, repo, "c@sbc", "/r/leg0.wav", "/r/c.wav", time.Now().UTC().Add(time.Second))
+	assert.Equal(t, 1, countRows(t, db, "cdr"))
+}
+
+func TestIntegrationEraseRacingWithStart(t *testing.T) {
+	db := openTestDB(t, testConfig(t))
+	ctx := context.Background()
+	require.NoError(t, db.Migrate(ctx))
+	repo := NewRepository(db, testLogger())
+
+	for i := 0; i < 50; i++ {
+		callID := fmt.Sprintf("race-%d", i)
+		s := &Session{ID: uuid.NewString(), NodeID: "n", CallID: callID, SessionID: "r", StartTime: time.Now().UTC().Add(-time.Second)}
+		var wg sync.WaitGroup
+		var startErr, eraseErr error
+		wg.Add(2)
+		go func() { defer wg.Done(); startErr = repo.StartCall(ctx, s, nil) }()
+		go func() { defer wg.Done(); _, eraseErr = repo.DeleteCallData(callID) }()
+		wg.Wait()
+		require.NoError(t, eraseErr)
+		if startErr != nil {
+			require.ErrorIs(t, startErr, ErrCallErased)
+		}
+	}
+	assert.Zero(t, countRows(t, db, "sessions"), "whichever commits first, no erased call remains")
+}
+
+// stallingProxy forwards TCP connections to target until a client sends
+// trigger; from then on nothing is forwarded any more, but connections stay
+// open, like a server that stopped replying.
+func stallingProxy(t *testing.T, target, trigger string) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	done := make(chan struct{})
+	t.Cleanup(func() { close(done); _ = ln.Close() })
+
+	var stalled atomic.Bool
+	forward := func(dst, src net.Conn, fromClient bool) {
+		buf := make([]byte, 64*1024)
+		for {
+			n, err := src.Read(buf)
+			if err != nil {
+				return
+			}
+			if fromClient && bytes.Contains(buf[:n], []byte(trigger)) {
+				stalled.Store(true)
+			}
+			if stalled.Load() {
+				continue
+			}
+			if _, err := dst.Write(buf[:n]); err != nil {
+				return
+			}
+		}
+	}
+	go func() {
+		for {
+			client, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			server, err := net.Dial("tcp", target)
+			if err != nil {
+				_ = client.Close()
+				return
+			}
+			go func() {
+				<-done
+				_ = client.Close()
+				_ = server.Close()
+			}()
+			go forward(server, client, true)
+			go forward(client, server, false)
+		}
+	}()
+	return ln.Addr().String()
+}
+
+func TestIntegrationMigrationCleanupIsBounded(t *testing.T) {
+	cfg := testConfig(t)
+	if cfg.SSLMode != "disable" {
+		t.Skip("needs an unencrypted connection")
+	}
+	host, port, err := net.SplitHostPort(stallingProxy(t, net.JoinHostPort(cfg.Host, cfg.Port), "pg_advisory_unlock"))
+	require.NoError(t, err)
+	cfg.Host, cfg.Port = host, port
+	db := openTestDB(t, cfg)
+
+	result := make(chan error, 1)
+	go func() { result <- db.Migrate(context.Background()) }()
+	select {
+	case err := <-result:
+		assert.NoError(t, err, "the migrations themselves were applied")
+	case <-time.After(20 * time.Second):
+		t.Fatal("migration cleanup hung on a server that stopped replying")
+	}
 }

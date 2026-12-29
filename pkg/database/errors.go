@@ -12,7 +12,8 @@ import (
 // serialization failures. SQL errors such as constraint violations or bad
 // data are permanent; retrying them would block the write queue forever.
 func IsTransient(err error) bool {
-	if err == nil || errors.Is(err, context.Canceled) {
+	if err == nil || errors.Is(err, context.Canceled) ||
+		errors.Is(err, ErrNotFound) || errors.Is(err, ErrCallErased) {
 		return false
 	}
 	var pgErr *pgconn.PgError

@@ -2,6 +2,7 @@ package cdr
 
 import (
 	"context"
+	"errors"
 	"hash/fnv"
 	"sync"
 	"sync/atomic"
@@ -32,6 +33,14 @@ type writeOp struct {
 	// final marks the last op of the call.
 	final bool
 	run   func(ctx context.Context, s Store) error
+	// onErased, if set, runs when the store reports that the call was erased.
+	onErased func()
+}
+
+// opTracker follows the ops of one call that have not settled yet.
+type opTracker struct {
+	outstanding int
+	ended       bool // the final op has settled
 }
 
 // asyncWriter keeps database latency and outages off the SIP path. Ops go to
@@ -50,8 +59,9 @@ type asyncWriter struct {
 	mu     sync.Mutex // guards closed and sends on queues
 	closed bool
 
-	failedMu    sync.Mutex
+	failedMu    sync.Mutex // guards failedRoots and trackers
 	failedRoots map[string]struct{}
+	trackers    map[string]*opTracker // by sessionID, until the call has fully settled
 
 	ctx     context.Context // cancelled when Close gives up draining
 	abort   context.CancelFunc
@@ -80,6 +90,7 @@ func newAsyncWriter(store Store, logger *logrus.Logger, queueSize, workers int, 
 		backoffMin:     200 * time.Millisecond,
 		backoffMax:     10 * time.Second,
 		failedRoots:    map[string]struct{}{},
+		trackers:       map[string]*opTracker{},
 		ctx:            ctx,
 		abort:          cancel,
 	}
@@ -93,6 +104,7 @@ func newAsyncWriter(store Store, logger *logrus.Logger, queueSize, workers int, 
 
 // enqueue never blocks. It returns false if the op was dropped.
 func (w *asyncWriter) enqueue(op writeOp) bool {
+	w.track(op)
 	w.mu.Lock()
 	if w.closed {
 		w.mu.Unlock()
@@ -119,6 +131,7 @@ func (w *asyncWriter) enqueueWait(op writeOp, timeout time.Duration) bool {
 	if timeout <= 0 {
 		return w.enqueue(op)
 	}
+	w.track(op)
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 
@@ -161,14 +174,33 @@ func (w *asyncWriter) drop(op writeOp, reason string) {
 	w.settle(op, false)
 }
 
-// settle updates the root-failure bookkeeping once an op is done.
+// track registers an op before it is queued; settle is its counterpart.
+func (w *asyncWriter) track(op writeOp) {
+	w.failedMu.Lock()
+	defer w.failedMu.Unlock()
+	t := w.trackers[op.sessionID]
+	if t == nil {
+		t = &opTracker{}
+		w.trackers[op.sessionID] = t
+	}
+	t.outstanding++
+}
+
+// settle updates the root-failure bookkeeping once an op is done. A dropped
+// op settles at once, possibly before earlier ops of the same call that are
+// still queued or running, so the call's state is released only when its
+// final op and every other op have settled.
 func (w *asyncWriter) settle(op writeOp, ok bool) {
 	w.failedMu.Lock()
 	defer w.failedMu.Unlock()
 	if op.root && !ok {
 		w.failedRoots[op.sessionID] = struct{}{}
 	}
-	if op.final {
+	t := w.trackers[op.sessionID]
+	t.outstanding--
+	t.ended = t.ended || op.final
+	if t.ended && t.outstanding == 0 {
+		delete(w.trackers, op.sessionID)
 		delete(w.failedRoots, op.sessionID)
 	}
 }
@@ -218,6 +250,18 @@ func (w *asyncWriter) execute(op writeOp) {
 			if attempt > 1 {
 				log.WithField("attempts", attempt).Info("Database write succeeded after retrying")
 			}
+			w.settle(op, true)
+			return
+		}
+
+		if errors.Is(err, database.ErrCallErased) {
+			metrics.RecordDBWrite(op.kind, "erased")
+			log.Info("Database write discarded: the call was erased")
+			if op.onErased != nil {
+				op.onErased()
+			}
+			// Not a failure: the call's later ops must still run, so that its
+			// final op gets here and cleans up the recordings.
 			w.settle(op, true)
 			return
 		}

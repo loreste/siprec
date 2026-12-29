@@ -84,8 +84,32 @@ func (m *mockRepository) GetCDRByCallID(callID string) (*database.CDR, error) {
 	return m.cdr, nil
 }
 
-func (m *mockRepository) DeleteCallData(callID string) error {
-	return m.deleteErr
+// DeleteCallData returns the distinct recording paths of the mock's rows, like
+// the real repository.
+func (m *mockRepository) DeleteCallData(callID string) ([]string, error) {
+	if m.deleteErr != nil {
+		return nil, m.deleteErr
+	}
+	seen := map[string]bool{"": true}
+	var paths []string
+	add := func(p string) {
+		if !seen[p] {
+			seen[p] = true
+			paths = append(paths, p)
+		}
+	}
+	if m.cdr != nil {
+		add(m.cdr.RecordingPath)
+	}
+	if m.session != nil {
+		add(m.session.RecordingPath)
+	}
+	for _, s := range m.streams {
+		if s.RecordingPath != nil {
+			add(*s.RecordingPath)
+		}
+	}
+	return paths, nil
 }
 
 func TestGDPRService_EraseCallData_DeletesLocalRecordings(t *testing.T) {

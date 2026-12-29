@@ -305,7 +305,7 @@ generate a least-privilege SAS token.
 | `DB_PASSWORD` / `DB_PASSWORD_FILE` | Password, or a file containing it | - |
 | `DB_SCHEMA` | Schema siprec owns; nothing is created elsewhere | `siprec` |
 | `DB_SSL_MODE` | libpq sslmode (`verify-full` for remote servers) | `prefer` |
-| `DB_NODE_ID` | This server's ID in persisted rows (unique per server) | host name |
+| `DB_NODE_ID` | This server's ID in persisted rows (unique per server) | `NODE_ID`, else the host name |
 | `DB_WRITE_QUEUE_SIZE` | Async write queue capacity | `1000` |
 
 See [docs/configuration.md](docs/configuration.md#database-persistence-postgresql) for TLS, timeouts, migrations, outage behaviour and the table layout.

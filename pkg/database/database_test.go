@@ -1,6 +1,7 @@
 package database
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -164,6 +166,30 @@ func TestConnStringEscapesSecrets(t *testing.T) {
 	}
 }
 
+func TestParseKeepsPasswordVerbatim(t *testing.T) {
+	for _, pw := range []string{`p@ss/w:rd`, `it's`, `back\slash`, `sp ace=x`, `probe-prefix' probe-suffix`} {
+		c := validConfig()
+		c.Password = pw
+		pc, err := c.parse()
+		require.NoError(t, err)
+		assert.Equal(t, pw, pc.Password)
+	}
+}
+
+func TestOpenErrorsDoNotLeakThePassword(t *testing.T) {
+	c := validConfig()
+	c.Password = `probe-prefix' probe-suffix`
+	c.SSLMode = "verify-full"
+	c.SSLRootCert = filepath.Join(t.TempDir(), "missing-ca.pem")
+
+	_, err := Open(context.Background(), c, logrus.New())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "missing-ca.pem", "the error still explains the problem")
+	assert.NotContains(t, err.Error(), "probe-prefix")
+	assert.NotContains(t, err.Error(), "probe-suffix")
+	assert.NotContains(t, err.Error(), "password")
+}
+
 func TestLogFieldsOmitSecrets(t *testing.T) {
 	c := validConfig()
 	c.Password = "hunter2"
@@ -199,9 +225,11 @@ func TestBuiltinMigrations(t *testing.T) {
 
 	// Check statements only, not comments.
 	var stmts []string
-	for _, line := range strings.Split(migs[0].sql, "\n") {
-		if !strings.HasPrefix(strings.TrimSpace(line), "--") {
-			stmts = append(stmts, line)
+	for _, m := range migs {
+		for _, line := range strings.Split(m.sql, "\n") {
+			if !strings.HasPrefix(strings.TrimSpace(line), "--") {
+				stmts = append(stmts, line)
+			}
 		}
 	}
 	init := strings.Join(stmts, "\n")

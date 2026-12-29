@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 )
 
 // Config holds the PostgreSQL connection and persistence settings.
@@ -236,6 +238,23 @@ func (c Config) connString() string {
 		b.WriteString(quoteConnValue(kv[1]))
 	}
 	return b.String()
+}
+
+// parse builds the pgx configuration. pgx quotes the connection string in its
+// parse errors and masks passwords only on a best-effort basis, so the
+// password is left out of the string and set afterwards. Without DB_PASSWORD,
+// pgx's own lookup (PGPASSWORD, passfile) still applies.
+func (c Config) parse() (*pgx.ConnConfig, error) {
+	password := c.Password
+	c.Password = ""
+	connConfig, err := pgx.ParseConfig(c.connString())
+	if err != nil {
+		return nil, err
+	}
+	if password != "" {
+		connConfig.Password = password
+	}
+	return connConfig, nil
 }
 
 // LogFields returns the non-secret settings for structured logging.

@@ -1342,6 +1342,9 @@ func initialize() error {
 
 	if gdprEnabled && dbRepo != nil {
 		gdprService = compliance.NewGDPRService(dbRepo, appConfig.Compliance.GDPR.ExportDir, recordingStorage, logger)
+		if cdrService != nil {
+			cdrService.SetErasedCallHandler(gdprService.DeleteRecordings)
+		}
 		logger.WithField("export_dir", appConfig.Compliance.GDPR.ExportDir).Info("GDPR service initialized")
 	}
 

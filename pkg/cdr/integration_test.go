@@ -20,10 +20,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestIntegrationServiceWithPostgres runs the CDR service and its async
-// writer against a real repository (SIPREC_TEST_PG_DSN; see
-// pkg/database/integration_test.go) and checks the stored rows.
-func TestIntegrationServiceWithPostgres(t *testing.T) {
+// newIntegrationRepo returns a migrated repository in a schema of its own.
+func newIntegrationRepo(t *testing.T) (*database.Repository, *database.DB) {
+	t.Helper()
 	dsn := os.Getenv("SIPREC_TEST_PG_DSN")
 	if dsn == "" {
 		t.Skip("SIPREC_TEST_PG_DSN not set")
@@ -56,7 +55,14 @@ func TestIntegrationServiceWithPostgres(t *testing.T) {
 	})
 	require.NoError(t, db.Migrate(ctx))
 	repo := database.NewRepository(db, quietLogger())
+	return repo, db
+}
 
+// TestIntegrationServiceWithPostgres runs the CDR service and its async
+// writer against a real repository (SIPREC_TEST_PG_DSN; see
+// pkg/database/integration_test.go) and checks the stored rows.
+func TestIntegrationServiceWithPostgres(t *testing.T) {
+	repo, _ := newIntegrationRepo(t)
 	svc := newTestService(repo, 100, 2)
 
 	callID := "B2B.123@sbc"
@@ -113,4 +119,41 @@ func TestIntegrationServiceWithPostgres(t *testing.T) {
 	oc, err := repo.GetCDRByCallID("other@sbc")
 	require.NoError(t, err)
 	assert.Equal(t, "partial", oc.Status)
+}
+
+// TestIntegrationEraseDuringCall erases a call that is still being recorded:
+// its end must not store it again, and its recordings must be handed over for
+// deletion.
+func TestIntegrationEraseDuringCall(t *testing.T) {
+	repo, db := newIntegrationRepo(t)
+	svc := newTestService(repo, 100, 2)
+	discarded := make(chan []string, 1)
+	svc.SetErasedCallHandler(func(_ string, paths []string) { discarded <- paths })
+
+	info := startInfo("rec-1")
+	require.NoError(t, svc.StartSession(info))
+	require.Eventually(t, func() bool {
+		_, err := repo.GetSessionByCallID(info.CallID)
+		return err == nil
+	}, 5*time.Second, 10*time.Millisecond)
+
+	paths, err := repo.DeleteCallData(info.CallID)
+	require.NoError(t, err)
+	assert.Empty(t, paths, "the recordings are not known to the database yet")
+
+	require.NoError(t, svc.SetStreams("rec-1", []StreamInfo{{StreamID: "s0", Label: "leg0", RecordingPath: "/rec/leg0.wav"}}))
+	require.NoError(t, svc.EndSession("rec-1", "completed", nil))
+	svc.Close()
+
+	select {
+	case got := <-discarded:
+		assert.Equal(t, []string{"/rec/leg0.wav"}, got)
+	default:
+		t.Error("the recordings of the erased call were not handed over")
+	}
+	for _, table := range []string{"sessions", "participants", "streams", "cdr"} {
+		var n int
+		require.NoError(t, db.SQL().QueryRow("SELECT count(*) FROM "+table).Scan(&n))
+		assert.Zero(t, n, table)
+	}
 }

@@ -208,6 +208,11 @@ func (c *CDRService) EndSession(sessionID string, status string, errorMessage *s
 	call, exists := c.activeCDRs[sessionID]
 	if exists {
 		delete(c.activeCDRs, sessionID)
+		// Close no longer sees this call, so it must wait for finish below
+		// before it closes the writer. finish touches the disk, so it runs
+		// outside the mutex.
+		c.ending.Add(1)
+		defer c.ending.Done()
 	}
 	c.mutex.Unlock()
 
@@ -294,7 +299,41 @@ func (c *CDRService) finish(recordingSessionID string, call *activeCall, cdrStat
 		run: func(ctx context.Context, s Store) error {
 			return s.FinishCall(ctx, session, streams, cdr)
 		},
+		onErased: func() { c.discardRecordings(cdr, streams) },
 	}, wait)
+}
+
+// discardRecordings hands the recordings of a call that was erased before
+// this final write to the erased-call handler: the erase could not know about
+// these files, and no row refers to them.
+func (c *CDRService) discardRecordings(cdr *database.CDR, streams []*database.Stream) {
+	seen := map[string]bool{"": true}
+	var paths []string
+	add := func(p string) {
+		if !seen[p] {
+			seen[p] = true
+			paths = append(paths, p)
+		}
+	}
+	add(cdr.RecordingPath)
+	for _, s := range streams {
+		if s.RecordingPath != nil {
+			add(*s.RecordingPath)
+		}
+	}
+	if len(paths) == 0 {
+		return
+	}
+
+	c.mutex.RLock()
+	handler := c.erasedCallHandler
+	c.mutex.RUnlock()
+	if handler == nil {
+		c.logger.WithFields(logrus.Fields{"call_id": cdr.CallID, "paths": paths}).
+			Warn("Call was erased but GDPR support is disabled on this node; delete its recordings manually")
+		return
+	}
+	handler(cdr.CallID, paths)
 }
 
 // toDBParticipants converts rs-metadata participants that are not yet in

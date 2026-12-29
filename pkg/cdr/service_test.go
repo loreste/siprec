@@ -3,9 +3,11 @@ package cdr
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -492,4 +494,146 @@ func TestSplitAddr(t *testing.T) {
 		assert.Equal(t, want.host, h, in)
 		assert.Equal(t, want.port, p, in)
 	}
+}
+
+// blockOn is a logrus hook that parks the goroutine logging a message until
+// release is closed, to hold a call at a known point.
+type blockOn struct {
+	message string
+	reached chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (b *blockOn) Levels() []logrus.Level { return logrus.AllLevels }
+
+func (b *blockOn) Fire(e *logrus.Entry) error {
+	if e.Message == b.message {
+		b.once.Do(func() {
+			close(b.reached)
+			<-b.release
+		})
+	}
+	return nil
+}
+
+func TestCloseWaitsForCallsThatAreEnding(t *testing.T) {
+	store := newFakeStore()
+	svc := newTestService(store, 10, 1)
+	// EndSession logs this after taking the call out of the active map and
+	// before queueing its final write.
+	hook := &blockOn{message: "CDR session ended", reached: make(chan struct{}), release: make(chan struct{})}
+	svc.logger.AddHook(hook)
+
+	require.NoError(t, svc.StartSession(startInfo("rec1")))
+	ended := make(chan error, 1)
+	go func() { ended <- svc.EndSession("rec1", "completed", nil) }()
+	<-hook.reached
+
+	closed := make(chan struct{})
+	go func() {
+		svc.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+		t.Error("Close returned while a call was still ending")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(hook.release)
+	require.NoError(t, <-ended)
+	<-closed
+
+	assert.Equal(t, []string{opStartCall, opFinishCall}, store.snapshot(), "the final write is not lost")
+	for _, c := range store.cdrs {
+		assert.Equal(t, "completed", c.Status)
+	}
+}
+
+// countDrops is a logrus hook that counts dropped writes by reason.
+type countDrops struct {
+	mu       sync.Mutex
+	byReason map[string]int
+}
+
+func (c *countDrops) Levels() []logrus.Level { return []logrus.Level{logrus.WarnLevel} }
+
+func (c *countDrops) Fire(e *logrus.Entry) error {
+	if reason, ok := e.Data["reason"].(string); ok {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		c.byReason[reason]++
+	}
+	return nil
+}
+
+func TestCloseStopsWaitingOnceTheDrainBudgetIsSpent(t *testing.T) {
+	store := newFakeStore()
+	store.block = make(chan struct{}) // the database never answers
+	svc := newTestService(store, 1, 1)
+	svc.drainTimeout = 5 * time.Millisecond
+	const calls = 200
+	for i := 0; i < calls; i++ {
+		require.NoError(t, svc.StartSession(startInfo("rec"+strconv.Itoa(i))))
+	}
+
+	drops := &countDrops{byReason: map[string]int{}}
+	svc.logger.AddHook(drops)
+	svc.Close()
+
+	// Counting waits instead of time keeps this independent of machine load.
+	// The first call that finds the queue full uses up the whole budget;
+	// every later one must be dropped without waiting.
+	assert.LessOrEqual(t, drops.byReason["queue full at shutdown"], 1, "only one call may wait")
+	assert.GreaterOrEqual(t, drops.byReason["queue full"], calls-3)
+}
+
+func TestDroppedFinishBeforeRootFailureLeavesNoState(t *testing.T) {
+	store := newFakeStore()
+	store.block = make(chan struct{})
+	store.failures = []error{&pgconn.PgError{Code: "23505", Message: "duplicate"}} // for rec1's start
+	svc := newTestService(store, 1, 1)
+
+	require.NoError(t, svc.StartSession(startInfo("rec1"))) // running, blocked
+	require.Eventually(t, func() bool { return svc.writer.pending.Load() == 0 }, time.Second, time.Millisecond)
+	require.NoError(t, svc.StartSession(startInfo("filler")))    // fills the queue
+	require.NoError(t, svc.EndSession("rec1", "completed", nil)) // dropped before rec1's start fails
+	close(store.block)
+	svc.Close()
+
+	assert.Equal(t, []string{opStartCall, opFinishCall}, store.snapshot(), "only filler is written")
+	assert.Empty(t, svc.writer.failedRoots)
+	assert.Empty(t, svc.writer.trackers)
+}
+
+func TestErasedCallIsNotRetriedAndItsRecordingsAreHandedOver(t *testing.T) {
+	store := newFakeStore()
+	erased := fmt.Errorf("start call: %w", database.ErrCallErased)
+	store.failures = []error{io.ErrUnexpectedEOF, erased, erased} // start fails once, then start and finish find the call erased
+	svc := newTestService(store, 10, 1)
+
+	var gotCall string
+	var gotPaths []string
+	handled := 0
+	svc.SetErasedCallHandler(func(callID string, paths []string) {
+		handled++
+		gotCall, gotPaths = callID, paths
+	})
+
+	info := startInfo("rec1")
+	require.NoError(t, svc.StartSession(info))
+	require.NoError(t, svc.SetStreams("rec1", []StreamInfo{
+		{StreamID: "c_leg0", RecordingPath: "/rec/leg0.wav"},
+		{StreamID: "c_leg1", RecordingPath: "/rec/leg1.wav"},
+	}))
+	require.NoError(t, svc.EndSession("rec1", "completed", nil))
+	svc.Close()
+
+	assert.Equal(t, 3, store.attempts, "an erased call is not retried")
+	assert.Empty(t, store.snapshot())
+	assert.Equal(t, 1, handled)
+	assert.Equal(t, info.CallID, gotCall)
+	assert.Equal(t, []string{"/rec/leg0.wav", "/rec/leg1.wav"}, gotPaths, "each file once")
+	assert.Empty(t, svc.writer.failedRoots)
+	assert.Empty(t, svc.writer.trackers)
 }

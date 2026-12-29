@@ -7,7 +7,6 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/sirupsen/logrus"
 )
@@ -31,7 +30,7 @@ func Open(ctx context.Context, config Config, logger *logrus.Logger) (*DB, error
 		return nil, fmt.Errorf("invalid database configuration: %w", err)
 	}
 
-	connConfig, err := pgx.ParseConfig(config.connString())
+	connConfig, err := config.parse()
 	if err != nil {
 		return nil, fmt.Errorf("invalid database connection settings: %w", err)
 	}

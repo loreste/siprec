@@ -34,6 +34,11 @@ type CDRService struct {
 	piiRedactCDR     bool
 	stopCh           chan struct{} // signals auto-export goroutine to exit
 	closeOnce        sync.Once
+	ending           sync.WaitGroup // EndSession calls that Close must wait for
+
+	// erasedCallHandler deletes the recordings of a call that was erased
+	// before its final write.
+	erasedCallHandler func(callID string, recordingPaths []string)
 }
 
 // CDRConfig holds CDR service configuration
@@ -137,6 +142,14 @@ func (c *CDRService) SetPIIDetector(detector *pii.PIIDetector, enabled bool) {
 	if enabled && detector != nil {
 		c.logger.Info("PII redaction enabled for CDR fields")
 	}
+}
+
+// SetErasedCallHandler sets the function that deletes the recordings of a
+// call that was erased (GDPR) while it was active or its writes were pending.
+func (c *CDRService) SetErasedCallHandler(handler func(callID string, recordingPaths []string)) {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	c.erasedCallHandler = handler
 }
 
 // UpdateSession updates an active CDR with session information
@@ -516,15 +529,19 @@ func (c *CDRService) Close() {
 		c.activeCDRs = make(map[string]*activeCall)
 		c.mutex.Unlock()
 
+		// Calls that EndSession already took out of the map.
+		c.ending.Wait()
+
 		if len(remaining) > 0 {
 			c.logger.WithField("calls", len(remaining)).Warn("Recording calls still active at shutdown; recording them as terminated")
 		}
 		// Not on the SIP path any more: wait for queue space rather than
-		// drop, all within one drain budget.
+		// drop, all within one drain budget. Once it is used up, finish no
+		// longer waits.
 		deadline := time.Now().Add(c.drainTimeout)
 		reason := "server shutdown"
 		for id, call := range remaining {
-			c.finish(id, call, "partial", "terminated", &reason, max(time.Until(deadline), time.Millisecond))
+			c.finish(id, call, "partial", "terminated", &reason, time.Until(deadline))
 		}
 
 		if c.writer != nil {

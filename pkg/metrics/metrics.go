@@ -603,7 +603,7 @@ func Init(logger *logrus.Logger) {
 		DBWritesTotal = prometheus.NewCounterVec(
 			prometheus.CounterOpts{
 				Name: "siprec_db_writes_total",
-				Help: "Database writes by operation and result (success, failed, dropped, skipped, abandoned)",
+				Help: "Database writes by operation and result (success, failed, dropped, skipped, abandoned, erased)",
 			},
 			[]string{"op", "result"},
 		)

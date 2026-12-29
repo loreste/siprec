@@ -22,7 +22,9 @@ type CallDataRepository interface {
 	GetStreamsBySession(sessionID string) ([]*database.Stream, error)
 	GetTranscriptionsBySession(sessionID string) ([]*database.Transcription, error)
 	GetCDRByCallID(callID string) (*database.CDR, error)
-	DeleteCallData(callID string) error
+	// DeleteCallData deletes every row of the call and returns the recording
+	// files they referenced. On error nothing is deleted.
+	DeleteCallData(callID string) ([]string, error)
 }
 
 // GDPRService provides export and erasure capabilities for call data.
@@ -182,14 +184,20 @@ func (s *GDPRService) EraseCallData(callID string) error {
 		return fmt.Errorf("repository unavailable")
 	}
 
-	// Collect every recording file before the rows are deleted: the combined
-	// file (CDR/session) and each per-leg file (streams).
-	recordingPaths := s.recordingPaths(callID)
-
-	if err := s.repo.DeleteCallData(callID); err != nil {
+	recordingPaths, err := s.repo.DeleteCallData(callID)
+	if err != nil {
 		return err
 	}
+	s.DeleteRecordings(callID, recordingPaths)
 
+	s.logger.WithField("call_id", callID).Info("GDPR erase completed")
+	return nil
+}
+
+// DeleteRecordings deletes recording files of an erased call, locally and
+// from remote storage. Besides EraseCallData, the CDR service uses it for
+// calls that were erased before their recordings reached the database.
+func (s *GDPRService) DeleteRecordings(callID string, recordingPaths []string) {
 	for _, recordingPath := range recordingPaths {
 		if err := os.Remove(recordingPath); err != nil && !os.IsNotExist(err) {
 			s.logger.WithError(err).WithField("path", recordingPath).Warn("Failed to delete recording file during GDPR erase")
@@ -200,36 +208,4 @@ func (s *GDPRService) EraseCallData(callID string) error {
 			}
 		}
 	}
-
-	s.logger.WithField("call_id", callID).Info("GDPR erase completed")
-	return nil
-}
-
-// recordingPaths returns the distinct recording files persisted for a call:
-// the CDR's and session's recording_path (combined file or first leg) and
-// every stream's per-leg file.
-func (s *GDPRService) recordingPaths(callID string) []string {
-	seen := map[string]bool{}
-	var paths []string
-	add := func(p string) {
-		if p != "" && !seen[p] {
-			seen[p] = true
-			paths = append(paths, p)
-		}
-	}
-
-	if cdr, err := s.repo.GetCDRByCallID(callID); err == nil && cdr != nil {
-		add(cdr.RecordingPath)
-	}
-	if session, err := s.repo.GetSessionByCallID(callID); err == nil && session != nil {
-		add(session.RecordingPath)
-		if streams, err := s.repo.GetStreamsBySession(session.ID); err == nil {
-			for _, st := range streams {
-				if st != nil && st.RecordingPath != nil {
-					add(*st.RecordingPath)
-				}
-			}
-		}
-	}
-	return paths
 }

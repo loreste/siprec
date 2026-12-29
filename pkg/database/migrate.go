@@ -26,6 +26,11 @@ var embeddedMigrations embed.FS
 // another node that holds the migration lock.
 const migrationTimeout = 5 * time.Minute
 
+// migrationCleanupTimeout bounds each cleanup statement after a migration
+// run. Those run with statement_timeout disabled and outside the migration
+// context, so a server that stopped replying would otherwise hang startup.
+const migrationCleanupTimeout = 5 * time.Second
+
 type migration struct {
 	version int
 	name    string
@@ -112,8 +117,14 @@ func (d *DB) migrate(ctx context.Context, migs []migration) (err error) {
 	if _, err := conn.ExecContext(ctx, "SET statement_timeout TO 0"); err != nil {
 		return fmt.Errorf("migrate: %w", err)
 	}
+	cleanup := func(query string, args ...any) error {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), migrationCleanupTimeout)
+		defer cancel()
+		_, err := conn.ExecContext(cleanupCtx, query, args...)
+		return err
+	}
 	defer func() {
-		if _, resetErr := conn.ExecContext(context.Background(), "RESET statement_timeout"); resetErr != nil {
+		if resetErr := cleanup("RESET statement_timeout"); resetErr != nil {
 			// Don't return a connection with no timeout to the pool.
 			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
 		}
@@ -124,7 +135,7 @@ func (d *DB) migrate(ctx context.Context, migs []migration) (err error) {
 		return fmt.Errorf("migrate: acquire migration lock: %w", err)
 	}
 	defer func() {
-		if _, unlockErr := conn.ExecContext(context.Background(), "SELECT pg_advisory_unlock(hashtext($1))", lockKey); unlockErr != nil {
+		if unlockErr := cleanup("SELECT pg_advisory_unlock(hashtext($1))", lockKey); unlockErr != nil {
 			log.WithError(unlockErr).Warn("Failed to release migration lock; it is released when the connection closes")
 			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
 		}

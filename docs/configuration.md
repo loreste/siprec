@@ -879,9 +879,10 @@ Invalid values (a non-numeric size, a duration without a unit, an unknown SSL mo
 - **Outages:** a write that fails with a transient error (connection lost, timeout, server restarting) is retried with exponential backoff, from 200 ms up to 10 s, until it succeeds. Writes stay idempotent across retries. Meanwhile new writes queue up; when the queue is full they are dropped with a warning. A write that fails permanently (for example a constraint violation) is logged and not retried. If a call's start was lost, its later writes are skipped. The queue lives in memory: writes still queued when the process is killed are lost.
 - **Shutdown** records calls that are still active as `terminated` (CDR status `partial`), then waits up to 10 s for the queue to drain.
 - **After a crash**, siprec marks this node's sessions that were left `active` as `terminated` at the next startup.
+- **GDPR erase** (`/api/compliance/gdpr/erase`) deletes every session stored for the Call-ID and the recordings they refer to. It also stores a SHA-256 hash of the Call-ID in `erased_calls`, so writes that were still queued, on any server sharing the database, can't store the call again. If the call was still active or its writes were pending, its recordings are deleted when its last write is discarded; this needs `COMPLIANCE_GDPR_ENABLED=true` on the server that recorded it, otherwise that server logs a warning with the file paths.
 - `/health` reports the database as `degraded` when it doesn't answer a ping.
 
-Metrics: `siprec_db_writes_total{op,result}` (`success`, `failed`, `dropped`, `skipped`, `abandoned`), `siprec_db_write_retries_total{op}`, `siprec_db_write_queue_depth` and `siprec_db_write_duration_seconds{op}`.
+Metrics: `siprec_db_writes_total{op,result}` (`success`, `failed`, `dropped`, `skipped`, `abandoned`, `erased`), `siprec_db_write_retries_total{op}`, `siprec_db_write_queue_depth` and `siprec_db_write_duration_seconds{op}`.
 
 ### Preparing a shared or remote server
 
@@ -919,9 +920,10 @@ Connection poolers in transaction mode (PgBouncer `pool_mode=transaction`) are n
 | `participants` | participant of a session | `session_id` → `sessions.id`, `participant_id`, `type` (`caller`, `callee`, `observer`, `unknown`), `display_name`, `aor` |
 | `streams` | recorded leg | `session_id`, `stream_id` (`<Call-ID>_<label>`), `label`, `codec`, `sample_rate`, `recording_path` (the leg's WAV) |
 | `cdr` | finished session | `session_id` (unique), `node_id`, `call_id`, `caller_id`, `callee_id`, `status` (`completed`, `failed`, `partial`), `duration`, `recording_path`, `recording_size`, vendor IDs (`vendor_type`, `ucid`, `oracle_ucid`, …); other vendor IDs go in `vendor_metadata` (JSONB) |
+| `erased_calls` | erased Call-ID | `call_id_hash` (SHA-256), `erased_at` |
 | `events`, `transcriptions` | (not written yet) | `transcriptions.text_search` is a `tsvector` column with a GIN index, for full-text search |
 
-`type` is `caller`/`callee` only when the metadata says so explicitly: a vendor flag, Oracle's `callingParty` extension, or the participant built from `X-Calling-Participant`. Otherwise it is `unknown` and the CDR's `caller_id`/`callee_id` stay empty. Participant order isn't used, because vendors differ: Avaya lists the agent first, Cisco the caller. With PII redaction for CDRs enabled (`PII_APPLY_TO_CDR`), participant names and AORs and the stored rs-metadata are redacted too.
+`type` is `caller`/`callee` only when the metadata identifies a role explicitly: a vendor flag, Oracle's `callingParty` extension, or the participant built from `X-Calling-Participant`. One role is inferred: when the caller is identified and the call has exactly two participants, the other one is the `callee`, unless the metadata gives it another role. Otherwise `type` is `unknown` and the CDR's `caller_id`/`callee_id` stay empty. Participant order isn't used, because vendors differ: Avaya lists the agent first, Cisco the caller. With PII redaction for CDRs enabled (`PII_APPLY_TO_CDR`), participant names and AORs and the stored rs-metadata are redacted too.
 
 ## AMQP/RabbitMQ Integration
 
