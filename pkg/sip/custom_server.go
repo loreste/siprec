@@ -3753,6 +3753,87 @@ func (s *CustomSIPServer) doFinalizeCall(callID string, callState *CallState, re
 		"single_forwarder":  callState.RTPForwarder != nil,
 	}).Debug("Starting forwarder cleanup in finalizeCall")
 
+	s.releaseRecordings(callID, callState)
+	callState.PendingAckCSeq = 0
+
+	// Release allocated port pairs
+	pm := media.GetPortManager()
+	if callState.AllocatedPortPair != nil {
+		pm.ReleasePortPair(callState.AllocatedPortPair)
+		callState.AllocatedPortPair = nil
+	}
+
+	callState.State = "terminated"
+	callState.LastActivity = time.Now()
+
+	func() {
+		s.callMutex.Lock()
+		defer s.callMutex.Unlock()
+		delete(s.callStates, callID)
+	}()
+
+	// Remove from handler.ActiveCalls for pause/resume API support
+	s.removeCallFromActiveList(callID, callState)
+
+	if s.handler != nil {
+		s.handler.ClearSTTRouting(callID)
+		// Clear session metadata from transcription service to prevent memory leaks
+		if s.handler.ClearSessionMetadataCallback != nil && callState.RecordingSession != nil {
+			s.handler.ClearSessionMetadataCallback(callState.RecordingSession.ID)
+		}
+	}
+
+	if s.handler != nil {
+		if svc := s.handler.CDRService(); svc != nil && callState.RecordingSession != nil {
+			status := "completed"
+			recordingState := strings.ToLower(callState.RecordingSession.RecordingState)
+			switch recordingState {
+			case "cancelled":
+				status = "partial"
+			case "failed", "error":
+				status = "failed"
+			}
+			reasonLower := strings.ToLower(reason)
+			switch reasonLower {
+			case "cancelled":
+				status = "partial"
+			case "failed", "error":
+				status = "failed"
+			}
+			var errMsg *string
+			if status == "failed" && reason != "" {
+				errMsg = &reason
+			}
+			if err := svc.EndSession(callState.RecordingSession.ID, status, errMsg); err != nil {
+				s.logger.WithError(err).WithField("session_id", callState.RecordingSession.ID).Warn("Failed to record CDR for terminated session")
+			}
+		}
+	}
+
+	if callState.TraceScope != nil {
+		callState.TraceScope.Span().AddEvent("siprec.call.terminated", trace.WithAttributes(
+			attribute.String("termination.reason", reason),
+		))
+		callState.TraceScope.End(nil)
+		callState.TraceScope = nil
+	}
+
+	if s.handler != nil && s.handler.analyticsDispatcher != nil {
+		s.handler.analyticsDispatcher.CompleteCall(context.Background(), callID)
+	}
+
+	if s.handler != nil && s.handler.Notifier != nil {
+		s.handler.Notifier.ClearCallEndpoints(callID)
+		s.notifyMetadataEvent(notifyCtx, callState.RecordingSession, callID, "metadata.terminated", map[string]interface{}{
+			"termination_reason": reason,
+		})
+	}
+}
+
+// releaseRecordings stops and cleans up every forwarder of a call, combines
+// its legs if configured, and attaches the resulting files to the call's CDR.
+// It must run only once per call (see finalizeOnce).
+func (s *CustomSIPServer) releaseRecordings(callID string, callState *CallState) {
 	// stopAndCleanup signals a forwarder to stop, waits up to 100 ms for its
 	// goroutine to exit (so the WAV file is no longer being written), then
 	// runs Cleanup. The wait prevents the "file already closed" race where
@@ -3765,11 +3846,11 @@ func (s *CustomSIPServer) doFinalizeCall(callID string, callState *CallState, re
 		forwarder.Cleanup()
 	}
 
-	// Describe the recorded legs for the CDR/database before forwarders are released.
-	var cdrStreams []cdr.StreamInfo
-	if s.handler != nil && s.handler.CDRService() != nil && callState.RecordingSession != nil {
-		cdrStreams = collectStreamInfo(callID, callState)
-	}
+	// Describe the recorded legs for the CDR/database before forwarders are
+	// released. They are attached right away, so that a shutdown that runs out
+	// of time still persists them, and again once their paths are final.
+	legs := collectRecordedLegs(callID, callState)
+	s.attachStreamsToCDR(callState, legs)
 
 	// Collect recording legs with timing info for proper alignment (Fix G)
 	recordingLegs := make([]media.LegTiming, 0, len(callState.RTPForwarders))
@@ -3863,90 +3944,94 @@ func (s *CustomSIPServer) doFinalizeCall(callID string, callState *CallState, re
 	}
 	callState.StreamForwarders = nil
 
-	callState.PendingAckCSeq = 0
-
 	s.combineRecordingLegs(callID, callState, recordingLegs)
 
-	// Release allocated port pairs
-	pm := media.GetPortManager()
-	if callState.AllocatedPortPair != nil {
-		pm.ReleasePortPair(callState.AllocatedPortPair)
-		callState.AllocatedPortPair = nil
-	}
-
-	callState.State = "terminated"
-	callState.LastActivity = time.Now()
-
-	func() {
-		s.callMutex.Lock()
-		defer s.callMutex.Unlock()
-		delete(s.callStates, callID)
-	}()
-
-	// Remove from handler.ActiveCalls for pause/resume API support
-	s.removeCallFromActiveList(callID, callState)
-
-	if s.handler != nil {
-		s.handler.ClearSTTRouting(callID)
-		// Clear session metadata from transcription service to prevent memory leaks
-		if s.handler.ClearSessionMetadataCallback != nil && callState.RecordingSession != nil {
-			s.handler.ClearSessionMetadataCallback(callState.RecordingSession.ID)
-		}
-	}
-
-	if s.handler != nil {
-		if svc := s.handler.CDRService(); svc != nil && callState.RecordingSession != nil {
-			status := "completed"
-			recordingState := strings.ToLower(callState.RecordingSession.RecordingState)
-			switch recordingState {
-			case "cancelled":
-				status = "partial"
-			case "failed", "error":
-				status = "failed"
-			}
-			reasonLower := strings.ToLower(reason)
-			switch reasonLower {
-			case "cancelled":
-				status = "partial"
-			case "failed", "error":
-				status = "failed"
-			}
-			var errMsg *string
-			if status == "failed" && reason != "" {
-				errMsg = &reason
-			}
+	// Cleanup may have converted the recordings, which changes their paths.
+	s.attachStreamsToCDR(callState, legs)
+	if combined := combinedRecordingPath(callState); combined != "" && s.handler != nil {
+		if svc := s.handler.CDRService(); svc != nil {
 			sessionID := callState.RecordingSession.ID
-			if err := svc.SetStreams(sessionID, cdrStreams); err != nil {
-				s.logger.WithError(err).WithField("session_id", sessionID).Debug("Failed to attach recorded streams to CDR")
-			}
-			if combined := callState.RecordingSession.ExtendedMetadata["combined_recording_path"]; combined != "" {
-				if err := svc.UpdateSession(sessionID, cdr.CDRUpdate{RecordingPath: &combined}); err != nil {
-					s.logger.WithError(err).WithField("session_id", sessionID).Debug("Failed to set combined recording path on CDR")
-				}
-			}
-			if err := svc.EndSession(sessionID, status, errMsg); err != nil {
-				s.logger.WithError(err).WithField("session_id", callState.RecordingSession.ID).Warn("Failed to record CDR for terminated session")
+			if err := svc.UpdateSession(sessionID, cdr.CDRUpdate{RecordingPath: &combined}); err != nil {
+				s.logger.WithError(err).WithField("session_id", sessionID).Debug("Failed to set combined recording path on CDR")
 			}
 		}
 	}
+}
 
-	if callState.TraceScope != nil {
-		callState.TraceScope.Span().AddEvent("siprec.call.terminated", trace.WithAttributes(
-			attribute.String("termination.reason", reason),
-		))
-		callState.TraceScope.End(nil)
-		callState.TraceScope = nil
+func combinedRecordingPath(callState *CallState) string {
+	if callState.RecordingSession == nil {
+		return ""
 	}
+	return callState.RecordingSession.ExtendedMetadata["combined_recording_path"]
+}
 
-	if s.handler != nil && s.handler.analyticsDispatcher != nil {
-		s.handler.analyticsDispatcher.CompleteCall(context.Background(), callID)
+// attachStreamsToCDR sets the call's recorded legs on its active CDR.
+func (s *CustomSIPServer) attachStreamsToCDR(callState *CallState, legs []recordedLeg) {
+	if s.handler == nil || callState.RecordingSession == nil {
+		return
 	}
+	svc := s.handler.CDRService()
+	if svc == nil {
+		return
+	}
+	streams := make([]cdr.StreamInfo, 0, len(legs))
+	for _, leg := range legs {
+		streams = append(streams, leg.streamInfo())
+	}
+	sessionID := callState.RecordingSession.ID
+	if err := svc.SetStreams(sessionID, streams); err != nil {
+		s.logger.WithError(err).WithField("session_id", sessionID).Debug("Failed to attach recorded streams to CDR")
+	}
+}
 
-	if s.handler != nil && s.handler.Notifier != nil {
-		s.handler.Notifier.ClearCallEndpoints(callID)
-		s.notifyMetadataEvent(notifyCtx, callState.RecordingSession, callID, "metadata.terminated", map[string]interface{}{
-			"termination_reason": reason,
-		})
+// shutdownTeardownWorkers bounds how many calls are torn down at a time when
+// the server shuts down.
+const shutdownTeardownWorkers = 16
+
+// releaseActiveRecordings closes the recordings of every call that is still
+// active, like a BYE would, so that all legs are complete on disk and known to
+// the CDR service. The CDRs stay open: CDRService.Close records these calls as
+// terminated. It returns when all calls are done or ctx expires.
+func (s *CustomSIPServer) releaseActiveRecordings(ctx context.Context) {
+	type activeCall struct {
+		callID    string
+		callState *CallState
+	}
+	s.callMutex.RLock()
+	calls := make(chan activeCall, len(s.callStates))
+	for callID, callState := range s.callStates {
+		calls <- activeCall{callID, callState}
+	}
+	s.callMutex.RUnlock()
+	close(calls)
+
+	workers := min(shutdownTeardownWorkers, len(calls))
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for call := range calls {
+				if ctx.Err() != nil {
+					return
+				}
+				// Shared with finalizeCall: a BYE racing with the shutdown
+				// either has finished or finds nothing left to do.
+				call.callState.finalizeOnce.Do(func() {
+					s.releaseRecordings(call.callID, call.callState)
+				})
+			}
+		}()
+	}
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		s.logger.Warn("Shutdown timed out before all active recordings were closed")
 	}
 }
 
@@ -4367,10 +4452,26 @@ func callingParticipantID(session *siprec.RecordingSession) string {
 	return session.ExtendedMetadata["oracle_calling_party_id"]
 }
 
-// collectStreamInfo describes the call's recorded legs for the CDR service.
-// It must run before the forwarders are cleaned up. Forwarders may appear in
+// recordedLeg is one recorded stream of a call.
+type recordedLeg struct {
+	info      cdr.StreamInfo
+	forwarder *media.RTPForwarder
+}
+
+// streamInfo returns the leg with the forwarder's current recording path,
+// which Cleanup changes when it converts the recording.
+func (l recordedLeg) streamInfo() cdr.StreamInfo {
+	info := l.info
+	l.forwarder.CleanupMutex.Lock()
+	info.RecordingPath = l.forwarder.RecordingPath
+	l.forwarder.CleanupMutex.Unlock()
+	return info
+}
+
+// collectRecordedLegs describes the call's recorded legs for the CDR service.
+// It must run before the forwarders are released. Forwarders may appear in
 // both RTPForwarders and StreamForwarders; each is reported once.
-func collectStreamInfo(callID string, callState *CallState) []cdr.StreamInfo {
+func collectRecordedLegs(callID string, callState *CallState) []recordedLeg {
 	labels := make(map[*media.RTPForwarder]string, len(callState.StreamForwarders))
 	for label, f := range callState.StreamForwarders {
 		if f != nil {
@@ -4393,7 +4494,7 @@ func collectStreamInfo(callID string, callState *CallState) []cdr.StreamInfo {
 	}
 
 	seen := make(map[*media.RTPForwarder]bool, len(ordered))
-	var out []cdr.StreamInfo
+	var out []recordedLeg
 	for _, f := range ordered {
 		if f == nil || seen[f] || f.RecordingPath == "" {
 			continue
@@ -4410,17 +4511,16 @@ func collectStreamInfo(callID string, callState *CallState) []cdr.StreamInfo {
 		}
 		_, codecName, sampleRate, channels := f.GetCodecInfo()
 		info := cdr.StreamInfo{
-			StreamID:      streamID,
-			Label:         label,
-			RecordingPath: f.RecordingPath,
-			Codec:         codecName,
-			SampleRate:    sampleRate,
-			Channels:      channels,
+			StreamID:   streamID,
+			Label:      label,
+			Codec:      codecName,
+			SampleRate: sampleRate,
+			Channels:   channels,
 		}
 		if first, ok := media.GetFirstRTPTiming(f); ok {
 			info.StartTime = first
 		}
-		out = append(out, info)
+		out = append(out, recordedLeg{info: info, forwarder: f})
 	}
 	return out
 }
