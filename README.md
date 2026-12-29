@@ -70,7 +70,7 @@ On the ops side: Prometheus metrics cover SIP, RTP, STT, and AMQP. OpenTelemetry
 
 ### Storage & Messaging
 
-Upload recordings to S3, Google Cloud Storage, or Azure Blob Storage—or all three at once. AMQP/RabbitMQ integration handles real-time transcript delivery with batching, retries, and dead letter queues. MySQL/MariaDB can store sessions, transcriptions, and CDRs if you need a relational backend.
+Upload recordings to S3, Google Cloud Storage, or Azure Blob Storage—or all three at once. AMQP/RabbitMQ integration handles real-time transcript delivery with batching, retries, and dead letter queues. PostgreSQL can store sessions, participants, recorded streams and CDRs, on the same host or a remote, shared server.
 
 ### Scaling
 
@@ -297,12 +297,18 @@ generate a least-privilege SAS token.
 
 | Variable | Description | Default |
 | --- | --- | --- |
-| `DATABASE_ENABLED` | Enable MySQL persistence (requires `mysql` build tag) | `false` |
-| `DB_HOST` | MySQL host | `localhost` |
-| `DB_PORT` | MySQL port | `3306` |
+| `DATABASE_ENABLED` | Enable PostgreSQL persistence (13+) | `false` |
+| `DB_HOST` | PostgreSQL host(s) | `localhost` |
+| `DB_PORT` | PostgreSQL port | `5432` |
 | `DB_NAME` | Database name | `siprec` |
-| `DB_USERNAME` | Database user | `siprec` |
-| `DB_PASSWORD` | Database password | - |
+| `DB_USERNAME` | Database role | `siprec` |
+| `DB_PASSWORD` / `DB_PASSWORD_FILE` | Password, or a file containing it | - |
+| `DB_SCHEMA` | Schema siprec owns; nothing is created elsewhere | `siprec` |
+| `DB_SSL_MODE` | libpq sslmode (`verify-full` for remote servers) | `prefer` |
+| `DB_NODE_ID` | This server's ID in persisted rows (unique per server) | `NODE_ID`, else the host name |
+| `DB_WRITE_QUEUE_SIZE` | Async write queue capacity | `1000` |
+
+See [docs/configuration.md](docs/configuration.md#database-persistence-postgresql) for TLS, timeouts, migrations, outage behaviour and the table layout.
 
 ### Enterprise Scaling
 
@@ -485,7 +491,7 @@ When recordings are uploaded to cloud storage, a sidecar `<recording>.locations`
 - Go 1.26+
 - libopus development headers and `pkg-config` for Opus RTP decoding
 - Optional: bcg729 development headers for G.729 decoding
-- Optional: Docker, RabbitMQ, Redis, MySQL, Elasticsearch
+- Optional: Docker, RabbitMQ, Redis, PostgreSQL, Elasticsearch
 
 ### G.729 Codec Support
 
@@ -540,13 +546,13 @@ Opus RTP decoding uses libopus through a stateful CGO wrapper. Native builds req
 
 **macOS:** `brew install opus pkg-config`
 
-### Build Tags
-
-- `mysql` – Include MySQL/MariaDB support (requires build tag)
+### Building and testing
 
 ```bash
-# Build with MySQL support
-go build -tags mysql -o siprec ./cmd/siprec
+go build -o siprec ./cmd/siprec
+
+# PostgreSQL integration tests in a throwaway container (needs docker)
+make test-db
 
 # Run tests
 go test ./...
@@ -581,7 +587,7 @@ siprec/
 │   ├── config/          # Configuration management
 │   ├── core/            # Shared service registry
 │   ├── correlation/     # Request correlation ID tracking
-│   ├── database/        # MySQL/MariaDB integration
+│   ├── database/        # PostgreSQL persistence and migrations
 │   ├── elasticsearch/   # Analytics persistence
 │   ├── encryption/      # End-to-end encryption
 │   ├── errors/          # Error handling utilities

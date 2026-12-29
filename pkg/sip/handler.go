@@ -760,6 +760,12 @@ func (h *Handler) cleanupStaleSessions() {
 
 // CleanupActiveCalls cleans up all active calls
 func (h *Handler) CleanupActiveCalls() {
+	h.cleanupActiveCalls(context.Background())
+}
+
+// cleanupActiveCalls cleans up all active calls. ctx bounds how long it waits
+// for their recordings to be closed.
+func (h *Handler) cleanupActiveCalls(ctx context.Context) {
 	logger := h.Logger.WithField("component", "cleanup")
 	logger.Info("Cleaning up all active calls")
 
@@ -777,6 +783,12 @@ func (h *Handler) CleanupActiveCalls() {
 		activeCallData = append(activeCallData, callData)
 		return true // Continue iteration
 	})
+
+	// Close every leg's recording and attach it to the call's CDR. The loop
+	// below only knows about one forwarder per call.
+	if h.Server != nil {
+		h.Server.releaseActiveRecordings(ctx)
+	}
 
 	// Process all active calls outside of the iteration
 	for i, callUUID := range activeCallUUIDs {
@@ -1041,7 +1053,7 @@ func (h *Handler) Shutdown(ctx context.Context) error {
 	logger.WithField("active_calls", callCount).Info("Active calls before shutdown")
 
 	// First clean up all active calls
-	h.CleanupActiveCalls()
+	h.cleanupActiveCalls(ctx)
 
 	// Stop the session monitor
 	if h.monitorCancel != nil {

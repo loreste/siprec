@@ -832,6 +832,99 @@ grep '"call_id":"call-12345"' /var/log/siprec.log
 
 Authorization headers are automatically redacted in audit logs to prevent credential exposure. The redacted format shows `[REDACTED-<length>]` to indicate the header was present without exposing sensitive data.
 
+## Database persistence (PostgreSQL)
+
+With `DATABASE_ENABLED=true`, siprec stores every recording session in PostgreSQL 13 or later: the session, its participants, the per-leg streams with their WAV paths, and a CDR. Every build includes support (pure-Go `pgx` driver, no build tag).
+
+The database may run on another server and may be shared with other applications:
+
+- siprec creates and uses **only its own schema** (`DB_SCHEMA`, default `siprec`). Connections set `search_path` to that schema, and `public` or other schemas are never touched.
+- Connections identify themselves as `application_name = siprec@<node>`, so a DBA can tell them apart in `pg_stat_activity`.
+- Each row records the `node_id` of the siprec server that wrote it. Several servers can share one database; `recording_path` values are local to that node. `DB_NODE_ID` must be unique per server.
+
+### Variables
+
+| Variable | Description | Default |
+| --- | --- | --- |
+| `DATABASE_ENABLED` | Enable PostgreSQL persistence | `false` |
+| `DB_HOST` | Host name or IP. A comma-separated list enables libpq multi-host failover | `localhost` |
+| `DB_PORT` | Port, or one port per host | `5432` |
+| `DB_NAME` | Database name | `siprec` |
+| `DB_USERNAME` | Database role | `siprec` |
+| `DB_PASSWORD` | Password (any characters; it is quoted, never interpolated) | - |
+| `DB_PASSWORD_FILE` | Read the password from a file instead (e.g. systemd credentials). Mutually exclusive with `DB_PASSWORD` | - |
+| `DB_SCHEMA` | Schema holding all siprec tables, including `schema_migrations`. Lowercase letters, digits, `_`; `public` is refused | `siprec` |
+| `DB_SSL_MODE` | libpq `sslmode`: `disable`, `allow`, `prefer`, `require`, `verify-ca`, `verify-full`. Use `verify-full` for a remote database | `prefer` |
+| `DB_SSL_ROOT_CERT` | CA bundle used to verify the server | system roots |
+| `DB_SSL_CERT`, `DB_SSL_KEY` | Client certificate and key (set both) | - |
+| `DB_TARGET_SESSION_ATTRS` | libpq `target_session_attrs`; `read-write` picks the primary among several hosts | `read-write` |
+| `DB_APPLICATION_NAME` | `application_name` reported to the server | `siprec@<node id>` |
+| `DB_CONNECT_TIMEOUT` | Connection timeout | `10s` |
+| `DB_QUERY_TIMEOUT` | Per-query timeout, also sent as `statement_timeout` | `10s` |
+| `DB_MAX_OPEN_CONNS` / `DB_MAX_IDLE_CONNS` | Pool size. Kept small, since the server is shared | `10` / `2` |
+| `DB_CONN_MAX_LIFETIME` / `DB_CONN_MAX_IDLE_TIME` | Pool connection recycling | `30m` / `5m` |
+| `DB_AUTO_MIGRATE` | Apply pending migrations at startup. When `false`, siprec only checks that the schema is current and refuses to start otherwise | `true` |
+| `DB_NODE_ID` | This server's ID in persisted rows | `NODE_ID`, else the host name |
+| `DB_WRITE_QUEUE_SIZE` | Capacity of the async write queue | `1000` |
+| `DB_WRITE_WORKERS` | Writer goroutines (at most `DB_MAX_OPEN_CONNS`) | `4` |
+| `DB_STORE_RAW_METADATA` | Store the rs-metadata XML and the SDP offer on each session row | `true` |
+
+Invalid values (a non-numeric size, a duration without a unit, an unknown SSL mode) stop the server at startup instead of silently falling back to defaults.
+
+### Behaviour
+
+- **Startup fails fast.** If the database can't be reached, the server is older than PostgreSQL 13, or a migration fails, siprec exits with an error and systemd restarts it.
+- **Migrations** are embedded in the binary (`pkg/database/migrations`). Each one runs in a single transaction together with its `schema_migrations` row, so a failed migration leaves nothing behind. A PostgreSQL advisory lock stops several servers sharing the database from migrating at the same time.
+- **Writes never block SIP.** They go to a bounded in-memory queue drained by `DB_WRITE_WORKERS` goroutines. A call's writes always go to the same worker, in order. Each call takes three transactions: start (session and participants), an update on re-INVITE/UPDATE (new participants), and finish (streams, final session state, CDR).
+- **Outages:** a write that fails with a transient error (connection lost, timeout, server restarting) is retried with exponential backoff, from 200 ms up to 10 s, until it succeeds. Writes stay idempotent across retries. Meanwhile new writes queue up; when the queue is full they are dropped with a warning. A write that fails permanently (for example a constraint violation) is logged and not retried. If a call's start was lost, its later writes are skipped. The queue lives in memory: writes still queued when the process is killed are lost.
+- **Shutdown** records calls that are still active as `terminated` (CDR status `partial`), then waits up to 10 s for the queue to drain.
+- **After a crash**, siprec marks this node's sessions that were left `active` as `terminated` at the next startup.
+- **GDPR erase** (`/api/compliance/gdpr/erase`) deletes every session stored for the Call-ID and the recordings they refer to. It also stores a SHA-256 hash of the Call-ID in `erased_calls`, so writes that were still queued, on any server sharing the database, can't store the call again. If the call was still active or its writes were pending, its recordings are deleted when its last write is discarded; this needs `COMPLIANCE_GDPR_ENABLED=true` on the server that recorded it, otherwise that server logs a warning with the file paths.
+- `/health` reports the database as `degraded` when it doesn't answer a ping.
+
+Metrics: `siprec_db_writes_total{op,result}` (`success`, `failed`, `dropped`, `skipped`, `abandoned`, `erased`), `siprec_db_write_retries_total{op}`, `siprec_db_write_queue_depth` and `siprec_db_write_duration_seconds{op}`.
+
+### Preparing a shared or remote server
+
+siprec needs to own its schema. If its role may not create schemas in the database, have a DBA create the role and the schema first:
+
+```sql
+CREATE ROLE siprec LOGIN PASSWORD '...';
+CREATE SCHEMA siprec AUTHORIZATION siprec;
+```
+
+To run siprec with a role that can only read and write rows, apply migrations as the schema owner (one start with `DB_AUTO_MIGRATE=true`, using the owner's credentials). Then give the runtime role `USAGE` on the schema and `SELECT, INSERT, UPDATE, DELETE` on its tables, and run it with `DB_AUTO_MIGRATE=false`.
+
+Other applications should keep their own tables in their own schema and read siprec's tables through a role with `USAGE` on the `siprec` schema and `SELECT` on its tables.
+
+Example for a remote server with TLS:
+
+```bash
+DATABASE_ENABLED=true
+DB_HOST=pg.example.internal
+DB_NAME=callrecording
+DB_USERNAME=siprec
+DB_PASSWORD_FILE=/etc/siprec/db_password
+DB_SSL_MODE=verify-full
+DB_SSL_ROOT_CERT=/etc/pki/tls/certs/pg-ca.pem
+DB_NODE_ID=rec-milan-01
+```
+
+Connection poolers in transaction mode (PgBouncer `pool_mode=transaction`) are not supported, because siprec relies on session settings (`search_path`, `statement_timeout`). Connect directly, or use session pooling.
+
+### Tables
+
+| Table | One row per | Key columns |
+| --- | --- | --- |
+| `sessions` | recording session | `id` (UUID), `node_id`, `call_id` (SIP Call-ID), `session_id` (rs-metadata recording session ID), `status` (`active`, `completed`, `failed`, `partial`, `terminated`), `start_time`, `end_time`, `duration` (s), `recording_path` (combined WAV, else the first leg), `source_ip` |
+| `participants` | participant of a session | `session_id` → `sessions.id`, `participant_id`, `type` (`caller`, `callee`, `observer`, `unknown`), `display_name`, `aor` |
+| `streams` | recorded leg | `session_id`, `stream_id` (`<Call-ID>_<label>`), `label`, `codec`, `sample_rate`, `recording_path` (the leg's WAV) |
+| `cdr` | finished session | `session_id` (unique), `node_id`, `call_id`, `caller_id`, `callee_id`, `status` (`completed`, `failed`, `partial`), `duration`, `recording_path`, `recording_size`, vendor IDs (`vendor_type`, `ucid`, `oracle_ucid`, …); other vendor IDs go in `vendor_metadata` (JSONB) |
+| `erased_calls` | erased Call-ID | `call_id_hash` (SHA-256), `erased_at` |
+| `events`, `transcriptions` | (not written yet) | `transcriptions.text_search` is a `tsvector` column with a GIN index, for full-text search |
+
+`type` is `caller`/`callee` only when the metadata identifies a role explicitly: a vendor flag, Oracle's `callingParty` extension, or the participant built from `X-Calling-Participant`. One role is inferred: when the caller is identified and the call has exactly two participants, the other one is the `callee`, unless the metadata gives it another role. Otherwise `type` is `unknown` and the CDR's `caller_id`/`callee_id` stay empty. Participant order isn't used, because vendors differ: Avaya lists the agent first, Cisco the caller. With PII redaction for CDRs enabled (`PII_APPLY_TO_CDR`), participant names and AORs and the stored rs-metadata are redacted too.
+
 ## AMQP/RabbitMQ Integration
 
 Real-time transcription delivery via AMQP message queues.

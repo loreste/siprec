@@ -141,8 +141,8 @@ services:
       - POSTGRES_USER=siprec
       - POSTGRES_PASSWORD=siprec_password
     volumes:
+      # siprec creates its schema and tables itself (embedded migrations).
       - postgres_data:/var/lib/postgresql/data
-      - ./scripts/postgres-init.sql:/docker-entrypoint-initdb.d/init.sql:ro
     networks:
       - siprec-network
     restart: unless-stopped

@@ -37,9 +37,6 @@ jobs:
         go test -v -race -coverprofile=coverage.out -covermode=atomic ./pkg/... ./cmd/...
         go tool cover -func=coverage.out
 
-    - name: Verify MySQL-tagged compilation
-      run: CGO_ENABLED=1 go build -tags mysql ./...
-
     - name: Upload coverage to Codecov
       uses: codecov/codecov-action@v7
       with:
@@ -47,6 +44,44 @@ jobs:
         flags: unittests
         name: codecov-umbrella
         fail_ci_if_error: false
+
+  database:
+    name: PostgreSQL Integration Tests
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: siprec_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d siprec_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v7
+
+    - name: Setup Go
+      uses: actions/setup-go@v7
+      with:
+        go-version-file: go.mod
+        cache: true
+
+    - name: Install native codec dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y libopus-dev pkg-config
+
+    - name: Run database integration tests
+      env:
+        SIPREC_TEST_PG_DSN: postgres://postgres:test@localhost:5432/siprec_test?sslmode=disable
+      run: go test -v -count=1 -tags integration ./pkg/database/ ./pkg/cdr/
 
   integration:
     name: Integration Tests

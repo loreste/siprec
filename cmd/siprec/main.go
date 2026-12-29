@@ -5,7 +5,6 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -82,7 +81,7 @@ var (
 
 	tracingShutdown     = func(ctx context.Context) error { return nil }
 	analyticsDispatcher *analytics.Dispatcher
-	dbConn              *database.MySQLDatabase
+	dbConn              *database.DB
 	dbRepo              *database.Repository
 	cdrService          *cdr.CDRService
 	gdprService         *compliance.GDPRService
@@ -267,8 +266,12 @@ func main() {
 	// Graceful shutdown handling
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM, syscall.SIGINT)
+	// Closed when a shutdown signal arrives; from then on the handler below
+	// owns process exit.
+	shutdownStarted := make(chan struct{})
 	go func() {
 		sig := <-sigChan
+		close(shutdownStarted)
 		logger.WithField("signal", sig.String()).Info("Received shutdown signal, cleaning up...")
 
 		// Create a context with timeout for graceful shutdown
@@ -478,6 +481,18 @@ func main() {
 
 	// Wait for all server goroutines to complete
 	wg.Wait()
+
+	// Cancelling the root context at the start of a graceful shutdown stops
+	// the SIP server, which releases wg. Returning here would exit the process
+	// while the handler is still flushing the CDR queue, AMQP, STT and the
+	// database, so wait for it (it calls os.Exit when done), with a hard cap.
+	select {
+	case <-shutdownStarted:
+		time.Sleep(60 * time.Second)
+		logger.Error("Graceful shutdown did not finish within 60s; exiting")
+		os.Exit(1)
+	default:
+	}
 }
 
 // initialize loads configuration and initializes all components
@@ -650,18 +665,30 @@ func initialize() error {
 	tracingShutdown = shutdownTracing
 
 	if appConfig.Database.Enabled {
-		dbConn, dbRepo, err = database.InitializeDatabase(logger)
+		// Fail fast: with DATABASE_ENABLED=true the server does not start
+		// unless PostgreSQL is reachable and the schema is current.
+		dbConn, dbRepo, err = database.InitializeDatabase(rootCtx, logger)
 		if err != nil {
-			if errors.Is(err, database.ErrMySQLDisabled) {
-				logger.Warn("Database enabled but binary built without MySQL support; continuing without database persistence")
-			} else {
-				return fmt.Errorf("failed to initialize database: %w", err)
-			}
-		} else {
-			logger.Info("Database connection established")
-			cdrService = cdr.NewCDRService(dbRepo, cdr.CDRConfig{}, logger)
-			logger.Info("CDR service initialized")
+			return fmt.Errorf("failed to initialize database: %w", err)
 		}
+		dbCfg := dbConn.Config()
+
+		recoverCtx, recoverCancel := context.WithTimeout(rootCtx, dbCfg.QueryTimeout)
+		if n, err := dbRepo.MarkInterruptedSessions(recoverCtx, dbCfg.NodeID); err != nil {
+			logger.WithError(err).Warn("Failed to close sessions left active by a previous run")
+		} else if n > 0 {
+			logger.WithFields(logrus.Fields{"sessions": n, "node_id": dbCfg.NodeID}).
+				Warn("Marked sessions left active by a previous run as terminated")
+		}
+		recoverCancel()
+
+		cdrService = cdr.NewCDRService(dbRepo, cdr.CDRConfig{
+			NodeID:           dbCfg.NodeID,
+			WriteQueueSize:   dbCfg.WriteQueueSize,
+			WriteWorkers:     dbCfg.WriteWorkers,
+			WriteTimeout:     dbCfg.ConnectTimeout + 2*dbCfg.QueryTimeout,
+			StoreRawMetadata: dbCfg.StoreRawMetadata,
+		}, logger)
 	} else {
 		logger.Debug("Database persistence disabled by configuration")
 	}
@@ -1315,6 +1342,9 @@ func initialize() error {
 
 	if gdprEnabled && dbRepo != nil {
 		gdprService = compliance.NewGDPRService(dbRepo, appConfig.Compliance.GDPR.ExportDir, recordingStorage, logger)
+		if cdrService != nil {
+			cdrService.SetErasedCallHandler(gdprService.DeleteRecordings)
+		}
 		logger.WithField("export_dir", appConfig.Compliance.GDPR.ExportDir).Info("GDPR service initialized")
 	}
 

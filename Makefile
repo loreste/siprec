@@ -1,8 +1,8 @@
 # Makefile for SIPREC Server
 .PHONY: help install deps fmt vet lint check \
-	build build-mysql build-test build-all build-race cross-build \
-	test test-mysql test-integration test-e2e test-all test-unit test-verbose \
-	coverage coverage-mysql benchmark \
+	build build-test build-all build-race cross-build \
+	test test-db test-integration test-e2e test-all test-unit test-verbose \
+	coverage benchmark \
 	docker-build docker-build-dev docker-test docker-push \
 	docker dev-up dev-down dev-logs dev-shell clean docs
 
@@ -104,10 +104,6 @@ build: ## Build the main binary (CGO enabled for bcg729 G.729 codec)
 	CGO_ENABLED=1 $(GOBUILD) $(GO_TAG_ARGS) $(BUILD_FLAGS) $(LDFLAGS) -o $(BUILD_DIR)/$(BINARY_NAME) $(BINARY_PATH)
 	@echo "Built $(BUILD_DIR)/$(BINARY_NAME)"
 
-build-mysql: ## Build the main binary with MySQL support enabled
-	@echo "Building $(BINARY_NAME) with MySQL support..."
-	$(MAKE) GO_BUILD_TAGS="mysql" build
-
 build-test: ## Build the test environment binary (CGO enabled for bcg729 G.729 codec)
 	@echo "Building $(TEST_BINARY)..."
 	@mkdir -p $(BUILD_DIR)
@@ -138,9 +134,14 @@ test: ## Run unit tests
 	@echo "Running unit tests..."
 	$(GOTEST) $(GO_TAG_ARGS) $(TEST_FLAGS) -short ./pkg/... ./cmd/...
 
-test-mysql: ## Run unit tests with MySQL support enabled
-	@echo "Running unit tests with MySQL support..."
-	$(MAKE) GO_BUILD_TAGS="mysql" test
+test-db: ## Run PostgreSQL integration tests in a throwaway postgres:16 container (needs docker)
+	@echo "Running PostgreSQL integration tests..."
+	@docker rm -f siprec-test-pg >/dev/null 2>&1 || true
+	docker run -d --name siprec-test-pg -e POSTGRES_PASSWORD=test -e POSTGRES_DB=siprec_test -p 127.0.0.1:55432:5432 postgres:16-alpine
+	@for i in $$(seq 1 30); do docker exec siprec-test-pg pg_isready -U postgres -d siprec_test >/dev/null 2>&1 && break; sleep 1; done
+	SIPREC_TEST_PG_DSN="postgres://postgres:test@127.0.0.1:55432/siprec_test?sslmode=disable" \
+		$(GOTEST) -tags integration -count=1 -v ./pkg/database/ ./pkg/cdr/; \
+		status=$$?; docker rm -f siprec-test-pg >/dev/null; exit $$status
 
 test-integration: ## Run integration tests
 	@echo "Running integration tests..."
@@ -168,10 +169,6 @@ coverage: ## Generate test coverage report
 	$(GO) tool cover -html=$(COVERAGE_FILE) -o $(COVERAGE_HTML)
 	$(GO) tool cover -func=$(COVERAGE_FILE)
 	@echo "Coverage report generated: $(COVERAGE_HTML)"
-
-coverage-mysql: ## Generate coverage report with MySQL support enabled
-	@echo "Generating coverage report with MySQL support..."
-	$(MAKE) GO_BUILD_TAGS="mysql" coverage
 
 test-coverage: coverage ## Alias for coverage
 	@echo "Coverage summary:"
@@ -338,20 +335,9 @@ db-up: ## Start PostgreSQL database
 db-down: ## Stop PostgreSQL database
 	docker-compose -f $(DEV_COMPOSE_FILE) --profile postgres down
 
-db-migrate: ## Run database migrations
-	@echo "Running database migrations..."
-	@if [ -f "scripts/init_db.sql" ]; then \
-		echo "Applying scripts/init_db.sql..."; \
-		if command -v psql >/dev/null 2>&1; then \
-			psql -h localhost -U postgres -d siprec -f scripts/init_db.sql; \
-		elif command -v mysql >/dev/null 2>&1; then \
-			mysql -h 127.0.0.1 -u root -p siprec < scripts/init_db.sql; \
-		else \
-			echo "No supported database client found (psql, mysql). Please apply scripts/init_db.sql manually."; \
-		fi \
-	else \
-		echo "Migration script not found!"; \
-	fi
+db-migrate: ## Database migrations are embedded in the binary
+	@echo "Migrations (pkg/database/migrations) are applied by siprec at startup when"
+	@echo "DATABASE_ENABLED=true and DB_AUTO_MIGRATE=true (the default). See docs/configuration.md."
 
 db-seed: ## Seed database with test data
 	@echo "Seeding database..."
