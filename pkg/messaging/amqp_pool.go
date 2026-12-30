@@ -249,7 +249,7 @@ func (p *AMQPPool) createChannel(conn *amqp.Connection) (*amqp.Channel, error) {
 		p.config.GlobalQos,
 	)
 	if err != nil {
-		ch.Close()
+		_ = ch.Close()
 		return nil, fmt.Errorf("failed to set QoS: %w", err)
 	}
 
