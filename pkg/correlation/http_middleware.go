@@ -1,6 +1,7 @@
 package correlation
 
 import (
+	"bufio"
 	"net"
 	"net/http"
 	"strings"
@@ -200,4 +201,13 @@ func (w *responseWrapper) Write(b []byte) (int, error) {
 // Unwrap returns the underlying ResponseWriter (for http.Flusher, etc.)
 func (w *responseWrapper) Unwrap() http.ResponseWriter {
 	return w.ResponseWriter
+}
+
+// Hijack lets WebSocket handlers take over the connection.
+func (w *responseWrapper) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	conn, rw, err := http.NewResponseController(w.ResponseWriter).Hijack()
+	if err == nil {
+		w.statusCode = http.StatusSwitchingProtocols
+	}
+	return conn, rw, err
 }
